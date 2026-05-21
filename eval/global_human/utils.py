@@ -268,10 +268,19 @@ def _fmt_per_human(metrics, key):
         return _NA
     return f"{avg_per_human(metrics[key]):.1f}"
 
+
+def _fmt_per_human_pct(metrics, key):
+    """Format a per-human fraction in [0,1] as a percentage (×100)."""
+    if key not in metrics or not metrics[key]:
+        return _NA
+    return f"{100.0 * avg_per_human(metrics[key]):.1f}"
+
 _METRIC_NAMES = [
     "ca_pve", "pa_pve", "me_pve",
     "ca_mpjpe", "pa_mpjpe", "me_mpjpe", "rt_error",
     "wa2_mpjpe", "waa_mpjpe", "rte", "rte_scaled", "jitter", "fs",
+    "sp_n_collisions", "sp_frac_buffer_filled",
+    "sp_n_faces_colliding", "sp_frac_faces_colliding",
     "precision", "recall", "f1_score",
 ]
 
@@ -291,6 +300,7 @@ def extract_metrics(file_path):
         f"MPJPE: {num}, PA-MPJPE: {num}, Metric-MPJPE: {num}, RootError: {num}, "
         f"W-MPJPE: {num}, WA-MPJPE: {num}, RTE: {num}, Scaled-RTE: {num}, "
         f"Jitter: {num}, Foot-Sliding: {num}, "
+        f"SP-NColl: {num}, SP-BufPct: {num}, SP-NFaces: {num}, SP-FacesPct: {num}, "
         f"Precision: {num}, Recall: {num}, F1-Score: {num}"
     )
     matches = re.findall(pattern, content)
@@ -441,6 +451,10 @@ def write_log(log_path, dataset, seq, counter, metrics):
             f"Scaled-RTE: {_fmt_per_human(metrics, 'rte_scaled')}, "
             f"Jitter: {_fmt_per_human(metrics, 'jitter')}, "
             f"Foot-Sliding: {_fmt_per_human(metrics, 'fs')}, "
+            f"SP-NColl: {_fmt_per_human(metrics, 'sp_n_collisions')}, "
+            f"SP-BufPct: {_fmt_per_human_pct(metrics, 'sp_frac_buffer_filled')}, "
+            f"SP-NFaces: {_fmt_per_human(metrics, 'sp_n_faces_colliding')}, "
+            f"SP-FacesPct: {_fmt_per_human_pct(metrics, 'sp_frac_faces_colliding')}, "
             f"Precision: {_fmt(metrics.get('precision'))}, "
             f"Recall: {_fmt(metrics.get('recall'))}, "
             f"F1-Score: {_fmt(metrics.get('f1_score'))}\n"
@@ -481,6 +495,12 @@ def get_summary_log(summary):
         f"  Scaled-RTE:  {fmt('rte_scaled')}\n"
         f"  Jitter:      {fmt('jitter')}\n"
         f"  Foot-Sliding: {fmt('fs')}\n"
+        f"\n"
+        f"Self-Penetration Metrics (per human):\n"
+        f"  N-Collisions:     {fmt('sp_n_collisions')}\n"
+        f"  Buffer-Used (%):  {fmt('sp_frac_buffer_filled')}\n"
+        f"  N-Faces-Coll:     {fmt('sp_n_faces_colliding')}\n"
+        f"  Faces-Coll (%):   {fmt('sp_frac_faces_colliding')}\n"
         f"\n"
         f"Detection Metrics (%):\n"
         f"  Precision:   {fmt('precision')}\n"
@@ -673,67 +693,53 @@ def compute_jitter(joints, fps=30):
     return pred_jitter.cpu().numpy() / 10.0
 
 def compute_self_penetration(verts, faces):
-    """
-    Detect self-intersecting triangles in a single human's SMPL mesh.
+    """Detect self-intersecting triangles for each human's SMPL mesh.
 
     Args:
-        verts: (N, V, 3) tensor — vertex positions for one human
+        verts: (N, V, 3) tensor — vertex positions for N humans
         faces: (F, 3) int tensor — triangle indices into verts (SMPL topology)
 
-    TODO
+    Returns:
+        dict with four (N,) float numpy arrays:
+            sp_n_collisions:         raw collision-pair count per human
+            sp_frac_buffer_filled:    fraction of the BVH max_collisions buffer used
+            sp_n_faces_colliding:    number of distinct faces involved in a collision
+            sp_frac_faces_colliding:  fraction of total SMPL faces involved
+        For N == 0, returns arrays of length 0.
     """
+    empty = {
+        "sp_n_collisions": np.zeros((0,), dtype=np.float32),
+        "sp_frac_buffer_filled": np.zeros((0,), dtype=np.float32),
+        "sp_n_faces_colliding": np.zeros((0,), dtype=np.float32),
+        "sp_frac_faces_colliding": np.zeros((0,), dtype=np.float32),
+    }
+    if verts.shape[0] == 0:
+        return empty
+
     from mesh_intersection.bvh_search_tree import BVH
 
     triangles = verts[:, faces].cuda()
-
-    bvh_model = BVH(max_collisions=8) # TODO: Change to a parameter maybe
+    bvh_model = BVH(max_collisions=8)
     collisions = bvh_model(triangles)
-    valid = collisions[..., 0] >= 0  # (N, max_collisions) — real-collision mask
+    valid = collisions[..., 0] >= 0  # (N, max_collisions)
 
-    n_collisions_per_human = valid.sum(dim=1).float()   # (N,)
+    n_collisions_per_human = valid.sum(dim=1).float()
     max_possible_collisions = collisions.shape[1]
-
-    # Fraction of collisions per maximum possible collisions for each human
     pct_buffer_filled_per_human = n_collisions_per_human / max_possible_collisions
-    for i, n in enumerate(pct_buffer_filled_per_human):
-        print(f"Human {i} fraction of collisions out of all possible number of collisions: {n.item()}")
 
-    # Number of collisions per human
-    for i, n in enumerate(n_collisions_per_human):
-        print(f"Human {i} collisions: {n.item()}")
-
-    # Fraction of faces that collides out of all the SMPL faces for each human
-    n_total_faces = faces.shape[0]                                       # F (13776 for SMPL)
+    n_total_faces = faces.shape[0]
     n_unique_faces_per_human = torch.zeros_like(n_collisions_per_human)
     for h in range(collisions.shape[0]):
-        pairs = collisions[h][valid[h]]                                  # (n_valid_h, 2)
+        pairs = collisions[h][valid[h]]
         n_unique_faces_per_human[h] = torch.unique(pairs.flatten()).numel()
     pct_faces_colliding_per_human = n_unique_faces_per_human / n_total_faces
-    for i, n in enumerate(pct_faces_colliding_per_human):
-        print(f"Human {i} fraction faces colliding: {n.item()}")
 
-    # Number of faces colliding per human
-    for i, n in enumerate(n_unique_faces_per_human):
-        print(f"Human {i} faces colliding: {n.item()}")
-
-    # Average fraction of collisions out of all possible collisions
-    avg_pct_buffer_filled = pct_buffer_filled_per_human.mean()
-    print(f"Average fraction of collisions out of all possible collisions: {avg_pct_buffer_filled.item()}")
-
-    # Average number of collisions
-    avg_n_collisions = n_collisions_per_human.mean()
-    print(f"Average number of collisions: {avg_n_collisions.item()}")
-
-    # Average fraction of faces that collides out of all the SMPL faces
-    avg_pct_faces_colliding = pct_faces_colliding_per_human.mean()
-    print(f"Average fraction of faces colliding: {avg_pct_faces_colliding.item()}")
-
-    # Average number of faces colliding
-    avg_n_faces_colliding = n_unique_faces_per_human.mean()
-    print(f"Average number of faces colliding: {avg_n_faces_colliding.item()}")
-
-    # Compute the pen amount
-    return "Self penetration compute called"
+    return {
+        "sp_n_collisions": n_collisions_per_human.detach().cpu().numpy(),
+        "sp_frac_buffer_filled": pct_buffer_filled_per_human.detach().cpu().numpy(),
+        "sp_n_faces_colliding": n_unique_faces_per_human.detach().cpu().numpy(),
+        "sp_frac_faces_colliding": pct_faces_colliding_per_human.detach().cpu().numpy(),
+    }
 
 def compute_foot_sliding(target_verts, pred_verts, thr=1e-2):
     """compute foot sliding error

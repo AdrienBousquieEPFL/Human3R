@@ -162,6 +162,299 @@ def match_2d(pr_j2d, gt_j2d):
     return bestMatch, update
 
 
+_CSV_PER_HUMAN_COLS = [
+    "me_mpjpe", "ca_mpjpe", "pa_mpjpe",
+    "me_pve", "ca_pve", "pa_pve", "rt_error",
+    "sp_n_collisions", "sp_frac_buffer_filled",
+    "sp_n_faces_colliding", "sp_frac_faces_colliding",
+]
+_CSV_GLOBAL_COLS = ["wa2_mpjpe", "waa_mpjpe", "rte", "rte_scaled", "jitter"]
+_CSV_HEADER = (
+    ["frame_idx", "img_basename", "human_id", "gid", "matched"]
+    + _CSV_PER_HUMAN_COLS
+    + _CSV_GLOBAL_COLS
+)
+_SUMMARY_KEYS = [
+    "ca_pve", "pa_pve", "me_pve",
+    "ca_mpjpe", "pa_mpjpe", "me_mpjpe", "rt_error",
+    "wa2_mpjpe", "waa_mpjpe", "rte", "rte_scaled", "jitter", "fs",
+    "sp_n_collisions", "sp_frac_buffer_filled",
+    "sp_n_faces_colliding", "sp_frac_faces_colliding",
+    "precision", "recall", "f1_score",
+]
+
+
+def _sample_dir_name(seq, tag):
+    """Flatten a tagged seq id (slashes → '__') into a single safe dir name."""
+    flat = seq.replace("/", "__").replace("\\", "__")
+    return f"{tag}__{flat}"
+
+
+def _align_global_to_frames(global_metrics, frame_idx_list):
+    """Group eval_global's F-dim arrays back to per-frame scalars.
+
+    eval_global indexes by matched-human-frame entries; a multi-person frame
+    contributes >1 row to the F-dim. We average those rows back to the frame.
+
+    - wa2_mpjpe / waa_mpjpe (F): assigned to frame_idx_list[i]
+    - rte / rte_scaled (F-1):    pairwise; assigned to the later frame
+                                 frame_idx_list[i+1]
+    - jitter (F-3):              4-point finite-diff; assigned to
+                                 frame_idx_list[i+3]
+    - fs:                        sparse (contact-only); not frame-aligned
+                                 here (kept only for the sequence summary)
+    """
+    out = defaultdict(lambda: defaultdict(list))
+    if not frame_idx_list:
+        return {}
+    fi = list(frame_idx_list)
+    F = len(fi)
+    for name in ("wa2_mpjpe", "waa_mpjpe"):
+        arr = global_metrics.get(name)
+        if arr is None:
+            continue
+        for i, val in enumerate(arr):
+            if i < F:
+                out[fi[i]][name].append(float(val))
+    for name in ("rte", "rte_scaled"):
+        arr = global_metrics.get(name)
+        if arr is None:
+            continue
+        for i, val in enumerate(arr):
+            j = i + 1
+            if j < F:
+                out[fi[j]][name].append(float(val))
+    arr = global_metrics.get("jitter")
+    if arr is not None:
+        for i, val in enumerate(arr):
+            j = i + 3
+            if j < F:
+                out[fi[j]]["jitter"].append(float(val))
+    return {int(f): {k: float(np.mean(vs)) for k, vs in d.items()}
+            for f, d in out.items()}
+
+
+_FRAC_AS_PCT_KEYS = {"sp_frac_buffer_filled", "sp_frac_faces_colliding"}
+
+
+def _summarize_metrics(metrics, counter):
+    """Build the (total_humans, value_dict) tuple consumed by get_summary_log
+    from an in-memory metrics dict (no _error_log parsing round-trip).
+
+    Fractional metrics (sp_frac_*) are scaled by 100 here so the summary
+    displays them as percentages — values stored in self.metrics and in CSV
+    remain raw fractions in [0,1]."""
+    total_humans = int(counter.get("n_human", 0))
+    out = {}
+    for name in _SUMMARY_KEYS:
+        v = metrics.get(name)
+        if v is None or (isinstance(v, (list, tuple)) and not v):
+            out[name] = None
+            continue
+        if name in ("precision", "recall", "f1_score"):
+            # Scalars set on self.metrics in finalize().
+            try:
+                out[name] = float(v)
+            except (TypeError, ValueError):
+                out[name] = None
+        else:
+            try:
+                val = float(avg_per_human(v))
+                if name in _FRAC_AS_PCT_KEYS:
+                    val *= 100.0
+                out[name] = val
+            except Exception:
+                out[name] = None
+    return total_humans, out
+
+
+def write_sample_artefacts(
+    sample_dir, sample_id, sample_tag, counter, metrics,
+    per_frame_records, global_per_frame, has_gt,
+):
+    """Write metrics_per_frame.csv + summary.txt for one sample."""
+    import csv
+
+    csv_path = os.path.join(sample_dir, "metrics_per_frame.csv")
+    with open(csv_path, "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(_CSV_HEADER)
+        for rec in per_frame_records:
+            f_idx = rec["frame_idx"]
+            img = rec["img_basename"]
+            n_pred = rec["n_pred"]
+            n_matched = rec["n_matched"]
+            sp = rec["sp"] or {}
+            camcoord = rec["camcoord"] or {}
+            matched_pid = rec["matched_pid"]
+            matched_gid = rec["matched_gid"]
+            pid_to_local = {int(p): k for k, p in enumerate(matched_pid)}
+
+            for h in range(n_pred):
+                row = {c: "" for c in _CSV_HEADER}
+                row["frame_idx"] = f_idx
+                row["img_basename"] = img
+                row["human_id"] = h
+                if h in pid_to_local:
+                    k = pid_to_local[h]
+                    row["gid"] = int(matched_gid[k])
+                    row["matched"] = 1
+                    if has_gt and camcoord:
+                        for name in ("me_mpjpe", "ca_mpjpe", "pa_mpjpe",
+                                     "me_pve", "ca_pve", "pa_pve", "rt_error"):
+                            arr = camcoord.get(name)
+                            if arr is not None and k < len(arr):
+                                row[name] = float(arr[k])
+                else:
+                    row["matched"] = 0
+                for name in ("sp_n_collisions", "sp_frac_buffer_filled",
+                             "sp_n_faces_colliding", "sp_frac_faces_colliding"):
+                    arr = sp.get(name)
+                    if arr is not None and h < len(arr):
+                        row[name] = float(arr[h])
+                w.writerow([row[c] for c in _CSV_HEADER])
+
+            # Frame-level aggregated 'ALL' row.
+            agg = {c: "" for c in _CSV_HEADER}
+            agg["frame_idx"] = f_idx
+            agg["img_basename"] = img
+            agg["human_id"] = "ALL"
+            agg["matched"] = n_matched
+            for name in ("sp_n_collisions", "sp_frac_buffer_filled",
+                         "sp_n_faces_colliding", "sp_frac_faces_colliding"):
+                arr = sp.get(name)
+                if arr is not None and len(arr) > 0:
+                    agg[name] = float(np.mean(arr))
+            if has_gt and camcoord:
+                for name in ("me_mpjpe", "ca_mpjpe", "pa_mpjpe",
+                             "me_pve", "ca_pve", "pa_pve", "rt_error"):
+                    arr = camcoord.get(name)
+                    if arr is not None and len(arr) > 0:
+                        agg[name] = float(np.mean(arr))
+            g = global_per_frame.get(f_idx, {})
+            for name in _CSV_GLOBAL_COLS:
+                if name in g:
+                    agg[name] = g[name]
+            w.writerow([agg[c] for c in _CSV_HEADER])
+
+    total_humans, summary_vals = _summarize_metrics(metrics, counter)
+    n_frames = len(per_frame_records)
+    n_pred_total = sum(r["n_pred"] for r in per_frame_records)
+    body = get_summary_log((total_humans, summary_vals))
+    header = (
+        f"Sample: {sample_id}\n"
+        f"Tag: {sample_tag}\n"
+        f"Frames: {n_frames}\n"
+        f"Predicted humans (total): {n_pred_total}\n"
+        f"Matched humans (total):  {total_humans}\n"
+        f"\n"
+    )
+    with open(os.path.join(sample_dir, "summary.txt"), "w") as f:
+        f.write(header + body)
+
+
+def write_run_summary(run_dir):
+    """Aggregate every sample under run_dir into metrics_per_video.csv and a
+    top-level summary.txt. Rank-0 only."""
+    import csv
+
+    samples = []
+    for name in sorted(os.listdir(run_dir)):
+        sub = os.path.join(run_dir, name)
+        sample_summary = os.path.join(sub, "summary.txt")
+        sample_csv = os.path.join(sub, "metrics_per_frame.csv")
+        if not (os.path.isdir(sub) and os.path.isfile(sample_summary)
+                and os.path.isfile(sample_csv)):
+            continue
+        samples.append((name, sub))
+
+    if not samples:
+        return
+
+    video_csv_cols = (
+        ["sample_id", "tag", "n_frames", "n_matched_humans"]
+        + _SUMMARY_KEYS
+    )
+    video_csv_path = os.path.join(run_dir, "metrics_per_video.csv")
+    overall_weighted_sums = {k: 0.0 for k in _SUMMARY_KEYS}
+    overall_weight = {k: 0 for k in _SUMMARY_KEYS}
+    overall_humans = 0
+
+    with open(video_csv_path, "w", newline="") as fcsv:
+        w = csv.writer(fcsv)
+        w.writerow(video_csv_cols)
+        for sample_id, sub in samples:
+            parsed = _parse_sample_summary(os.path.join(sub, "summary.txt"))
+            row = {c: "" for c in video_csv_cols}
+            row["sample_id"] = sample_id
+            row["tag"] = parsed.get("tag", "")
+            row["n_frames"] = parsed.get("n_frames", "")
+            row["n_matched_humans"] = parsed.get("total_humans", 0)
+            for k in _SUMMARY_KEYS:
+                v = parsed["values"].get(k)
+                if v is not None:
+                    row[k] = v
+                    overall_weighted_sums[k] += v * parsed.get("total_humans", 0)
+                    overall_weight[k] += parsed.get("total_humans", 0)
+            overall_humans += parsed.get("total_humans", 0)
+            w.writerow([row[c] for c in video_csv_cols])
+
+    overall = {}
+    for k in _SUMMARY_KEYS:
+        overall[k] = (overall_weighted_sums[k] / overall_weight[k]
+                      if overall_weight[k] > 0 else None)
+
+    body = get_summary_log((overall_humans, overall))
+    with open(os.path.join(run_dir, "summary.txt"), "w") as f:
+        f.write(f"Samples: {len(samples)}\n\n{body}")
+
+
+def _parse_sample_summary(path):
+    """Read a per-sample summary.txt and pull back the values we need to
+    populate metrics_per_video.csv. Robust to missing/N/A entries."""
+    info = {"tag": "", "n_frames": 0, "total_humans": 0, "values": {}}
+    label_to_key = {
+        "PVE": "ca_pve", "PA-PVE": "pa_pve", "Metric-PVE": "me_pve",
+        "MPJPE": "ca_mpjpe", "PA-MPJPE": "pa_mpjpe",
+        "Metric-MPJPE": "me_mpjpe", "Root-Error": "rt_error",
+        "W-MPJPE": "wa2_mpjpe", "WA-MPJPE": "waa_mpjpe",
+        "RTE": "rte", "Scaled-RTE": "rte_scaled",
+        "Jitter": "jitter", "Foot-Sliding": "fs",
+        "N-Collisions": "sp_n_collisions",
+        "Buffer-Used (%)": "sp_frac_buffer_filled",
+        "N-Faces-Coll": "sp_n_faces_colliding",
+        "Faces-Coll (%)": "sp_frac_faces_colliding",
+        "Precision": "precision", "Recall": "recall", "F1-Score": "f1_score",
+    }
+    with open(path, "r") as f:
+        for line in f:
+            s = line.strip()
+            if s.startswith("Tag:"):
+                info["tag"] = s.split(":", 1)[1].strip()
+            elif s.startswith("Frames:"):
+                try:
+                    info["n_frames"] = int(s.split(":", 1)[1].strip())
+                except ValueError:
+                    pass
+            elif s.startswith("Total Humans:"):
+                try:
+                    info["total_humans"] = int(s.split(":", 1)[1].strip())
+                except ValueError:
+                    pass
+            elif ":" in s:
+                label, rest = s.split(":", 1)
+                label = label.strip()
+                if label in label_to_key:
+                    val = rest.strip()
+                    if val == "N/A":
+                        continue
+                    try:
+                        info["values"][label_to_key[label]] = float(val)
+                    except ValueError:
+                        pass
+    return info
+
+
 class EvalChunkProcessor:
     """Streams the per-sequence post-processing + metric computation one chunk
     at a time. Carries minimal state across chunks (cumulative camera-pose
@@ -219,6 +512,12 @@ class EvalChunkProcessor:
         self.counter = Counter()
         self.metrics = defaultdict(list)
         self.global_batch = []
+        # Per-entry frame index parallel to self.global_batch (one entry per
+        # matched-human in a frame), so that eval_global's F-dim arrays can
+        # later be back-aligned to frame_idx.
+        self.global_batch_frame_idx = []
+        # Per-frame structured records consumed by the CSV writer.
+        self.per_frame_records = []
 
     def _process_pred(self, chunk_pred, reset_mask):
         """Per-chunk version of the old prepare_output body. Returns a pred
@@ -351,14 +650,18 @@ class EvalChunkProcessor:
             f_id_global = self.frame_counter + f_id_local
             n_humans_i = pred['shape'][f_id_local].shape[0]
 
+            sp_dict = None
             if n_humans_i > 0:
                 pred_v3d_c = get_pred_smpl(
                     pred, gt, f_id_local, self.args.is_naive,
                     self.smpl_layer, self.mhmr_img_res, K_to_proj,
                 )
                 pred_v3d_c = self.smpl_model.smplx2smpl @ pred_v3d_c
-                print(f"====== Frame {f_id_global} ======")
-                sp = compute_self_penetration(pred_v3d_c, self.smpl_model.smpl_faces['smpl'])
+                sp_dict = compute_self_penetration(
+                    pred_v3d_c, self.smpl_model.smpl_faces['smpl']
+                )
+                for k, v in sp_dict.items():
+                    self.metrics[k].append(v)
                 pred_j3d_c = self.smpl_model.j_regressor @ pred_v3d_c
                 pr_j2d = self._perspective_projection(
                     pred_j3d_c, K_to_proj[f_id_local].expand(n_humans_i, -1, -1),
@@ -378,6 +681,7 @@ class EvalChunkProcessor:
                     if n_humans_i > 0 else np.empty((0, 2), dtype=int)
                 )
 
+            camcoord_metrics = None
             if len(bestMatch) > 0:
                 self.counter.update({'n_human': len(bestMatch)})
                 pid, gid = bestMatch[:, 0], bestMatch[:, 1]
@@ -407,6 +711,27 @@ class EvalChunkProcessor:
                         entry["target_j3d"] = gt['j3d_w'][f_id_local][gid]
                         entry["target_v3d"] = gt['v3d_w'][f_id_local][gid]
                     self.global_batch.append(entry)
+                    self.global_batch_frame_idx.extend(
+                        [f_id_global] * len(bestMatch)
+                    )
+
+            img_basename = (
+                os.path.basename(self.filelist[f_id_global])
+                if self.filelist is not None and f_id_global < len(self.filelist)
+                else ""
+            )
+            self.per_frame_records.append({
+                "frame_idx": f_id_global,
+                "img_basename": img_basename,
+                "n_pred": int(n_humans_i),
+                "n_matched": int(len(bestMatch)),
+                "sp": sp_dict,                  # per-predicted-human dict or None
+                "camcoord": camcoord_metrics,   # per-matched-human dict or None
+                "matched_pid": (bestMatch[:, 0].astype(int)
+                                if len(bestMatch) > 0 else np.empty(0, dtype=int)),
+                "matched_gid": (bestMatch[:, 1].astype(int)
+                                if len(bestMatch) > 0 else np.empty(0, dtype=int)),
+            })
 
             if self.args.save:
                 color = 0.5 * (gt['img'][f_id_local].permute(1, 2, 0) + 1.0)
@@ -480,11 +805,14 @@ class EvalChunkProcessor:
     def finalize(self):
         """Compute precision/recall/F1 (when GT is available) and, if
         is_global, eval_global on the accumulated buffer. Returns
-        (counter, metrics) for write_log."""
+        (counter, metrics, per_frame_records, global_per_frame) for the
+        new CSV/summary writers; the first two also feed back-compat
+        write_log."""
         if self.has_gt:
             self.metrics['precision'], self.metrics['recall'], self.metrics['f1_score'] = compute_prf1(
                 self.counter['count'], self.counter['miss'], self.counter['fp'],
             )
+        global_per_frame = {}
         if self.is_global and self.global_batch:
             global_batch_cat = {
                 k: torch.cat([b[k] for b in self.global_batch])
@@ -495,7 +823,10 @@ class EvalChunkProcessor:
             )
             for k, v in global_metrics.items():
                 self.metrics[k].append(v)
-        return self.counter, self.metrics
+            global_per_frame = _align_global_to_frames(
+                global_metrics, self.global_batch_frame_idx,
+            )
+        return self.counter, self.metrics, self.per_frame_records, global_per_frame
 
 
 def eval_smpl_error(args, model, smpl_model, smpl_layer, save_dir=None):
@@ -610,15 +941,38 @@ def eval_smpl_error(args, model, smpl_model, smpl_layer, save_dir=None):
                         chunk_pred.clear()
                         chunk_views.clear()
 
-                counter, metrics = processor.finalize()
+                counter, metrics, per_frame_records, global_per_frame = (
+                    processor.finalize()
+                )
 
                 torch.cuda.empty_cache()
 
-                # Write to error log after each sequence
+                # Write to error log after each sequence (back-compat).
                 os.makedirs(save_dir, exist_ok=True)
                 write_log(error_log_path, args.eval_dataset, seq, counter, metrics)
 
+                # New per-sample CSV + summary artefacts.
+                sample_tag = (
+                    _CUSTOM_REGISTRY[seq]["tag"]
+                    if args.eval_dataset == "custom"
+                    else args.eval_dataset
+                )
+                sample_id = _sample_dir_name(seq, sample_tag)
+                sample_dir = os.path.join(save_dir, sample_id)
+                os.makedirs(sample_dir, exist_ok=True)
+                write_sample_artefacts(
+                    sample_dir=sample_dir,
+                    sample_id=sample_id,
+                    sample_tag=sample_tag,
+                    counter=counter,
+                    metrics=metrics,
+                    per_frame_records=per_frame_records,
+                    global_per_frame=global_per_frame,
+                    has_gt=seq_has_gt,
+                )
+
                 del processor, dataset, loader, counter, metrics
+                del per_frame_records, global_per_frame
                 del filelist, sampled_indices, state_args, trackers
                 gc.collect()
 
@@ -656,9 +1010,11 @@ def eval_smpl_error(args, model, smpl_model, smpl_layer, save_dir=None):
                     f.write(f_sub.read())
 
             log = get_summary_log(summary)
-            f.write(log) 
-    
+            f.write(log)
+
         print(log.strip())
+
+        write_run_summary(save_dir)
         
 
 
