@@ -53,6 +53,12 @@ def get_args_parser():
     parser.add_argument("--solve_pose", action="store_true", default=False)
     parser.add_argument("--vis", action="store_true", default=False)
     parser.add_argument("--save", action="store_true", default=False)
+    parser.add_argument(
+        "--save_replay", action="store_true", default=False,
+        help="Per sample, write a replay.pkl bundle (pts3ds/colors/conf/msks/verts/"
+             "cam_dict/smpl_*) matching demo.py --save_scene so replay.py can "
+             "open the eval'd sequence in SceneHumanViewer.",
+    )
     parser.add_argument("--is_naive", action="store_true", default=False)
     parser.add_argument("--use_ttt3r", action="store_true", default=False)
     parser.add_argument("--reset_interval", type=int, default=100000000)
@@ -519,6 +525,22 @@ class EvalChunkProcessor:
         # Per-frame structured records consumed by the CSV writer.
         self.per_frame_records = []
 
+        # Replay-bundle buffers — only filled when args.save_replay. Same
+        # shapes/dtypes as demo.py's ChunkProcessor viewer payload so the
+        # pickle is byte-compatible with replay.py.
+        self.replay_pts3ds = []
+        self.replay_colors = []
+        self.replay_conf = []
+        self.replay_msks = []
+        self.replay_verts = []
+        self.replay_smpl_id = []
+        self.replay_focal_chunks = []
+        self.replay_pp_chunks = []
+        self.replay_R_chunks = []
+        self.replay_t_chunks = []
+        self.replay_H = None
+        self.replay_W = None
+
     def _process_pred(self, chunk_pred, reset_mask):
         """Per-chunk version of the old prepare_output body. Returns a pred
         dict with the same keys: K, T_c2w (concatenated [B, ...]) and SMPL
@@ -576,7 +598,7 @@ class EvalChunkProcessor:
             p.get("smpl_loc", torch.empty(1, 0, 2))[0] for p in chunk_pred
         ]
 
-        if self.args.save:
+        if self.args.save or self.args.save_replay:
             has_mask = "msk" in chunk_pred[0]
             if has_mask:
                 msks = [p["msk"][..., 0] for p in chunk_pred]
@@ -733,6 +755,48 @@ class EvalChunkProcessor:
                                 if len(bestMatch) > 0 else np.empty(0, dtype=int)),
             })
 
+            if self.args.save_replay:
+                # Build the per-frame viewer payload — same shapes/dtypes as
+                # demo.py's ChunkProcessor (demo.py:622-639) so the resulting
+                # scene_bundle is byte-compatible with replay.py.
+                pose_i = pred['T_c2w'][f_id_local].unsqueeze(0)         # [1, 4, 4]
+                pts_world_i = self._geotrf(
+                    pose_i, pred['pts3d_self'][f_id_local],
+                )                                                      # [1, H, W, 3]
+                color_4d = (
+                    0.5 * (gt['img'][f_id_local:f_id_local + 1]
+                           .permute(0, 2, 3, 1) + 1.0)
+                ).cpu().numpy()                                        # [1, H, W, 3]
+                self.replay_pts3ds.append(
+                    pts_world_i.detach().cpu().numpy().astype(np.float16)
+                )
+                self.replay_colors.append(
+                    (color_4d.clip(0, 1) * 255 + 0.5).astype(np.uint8)
+                )
+                self.replay_conf.append(
+                    pred['conf_self'][f_id_local].detach().cpu()
+                    .numpy().astype(np.float16)
+                )
+                self.replay_msks.append(
+                    pred['msk'][f_id_local].detach().cpu()
+                    .numpy().astype(np.float16)
+                )
+                if n_humans_i > 0:
+                    vert_world = self._geotrf(
+                        pose_i, pred_v3d_c.unsqueeze(0),
+                    )[0]                                               # (N, V, 3)
+                    self.replay_verts.append(
+                        vert_world.detach().cpu().numpy()
+                    )
+                else:
+                    self.replay_verts.append(
+                        np.empty((0, 6890, 3), dtype=np.float32)
+                    )
+                smpl_id_t = chunk_pred[f_id_local].get(
+                    'smpl_id', torch.empty(1, 0),
+                )[0]
+                self.replay_smpl_id.append(smpl_id_t.cpu().numpy())
+
             if self.args.save:
                 color = 0.5 * (gt['img'][f_id_local].permute(1, 2, 0) + 1.0)
                 out_dir = f"{self.save_dir}/{self.seq}/{f_id_global:06d}"
@@ -800,7 +864,58 @@ class EvalChunkProcessor:
                     smpl_face=self.smpl_model.smpl_faces['smpl'],
                 )
 
+        if self.args.save_replay:
+            # Per-chunk camera arrays — same layout demo's ChunkProcessor uses
+            # (demo.py:642-647). focal/pp/R/t concatenate cleanly across chunks
+            # in finalize_replay.
+            K = pred['K']
+            T = pred['T_c2w']
+            self.replay_focal_chunks.append(
+                K[:, 0, 0].detach().cpu().numpy().astype(np.float32)
+            )
+            self.replay_pp_chunks.append(
+                K[:, :2, 2].detach().cpu().numpy().astype(np.float32)
+            )
+            self.replay_R_chunks.append(
+                T[:, :3, :3].detach().cpu().numpy().astype(np.float32)
+            )
+            self.replay_t_chunks.append(
+                T[:, :3, 3].detach().cpu().numpy().astype(np.float32)
+            )
+
         self.frame_counter += B
+
+    def finalize_replay(self, smpl_faces, size):
+        """Assemble the scene_bundle pickled to {sample_dir}/replay.pkl.
+
+        Mirrors demo.py:685-695 — concatenates the per-chunk camera arrays
+        into the single cam_dict the viewer expects, and returns the dict
+        the replay.py loader/SceneHumanViewer constructor consumes."""
+        cam_dict = {
+            "focal": np.concatenate(self.replay_focal_chunks, 0)
+                if self.replay_focal_chunks
+                else np.empty(0, dtype=np.float32),
+            "pp": np.concatenate(self.replay_pp_chunks, 0)
+                if self.replay_pp_chunks
+                else np.empty((0, 2), dtype=np.float32),
+            "R": np.concatenate(self.replay_R_chunks, 0)
+                if self.replay_R_chunks
+                else np.empty((0, 3, 3), dtype=np.float32),
+            "t": np.concatenate(self.replay_t_chunks, 0)
+                if self.replay_t_chunks
+                else np.empty((0, 3), dtype=np.float32),
+        }
+        return {
+            "pts3ds": self.replay_pts3ds,
+            "colors": self.replay_colors,
+            "conf": self.replay_conf,
+            "msks": self.replay_msks,
+            "verts": self.replay_verts,
+            "smpl_id": self.replay_smpl_id,
+            "smpl_faces": smpl_faces,
+            "cam_dict": cam_dict,
+            "size": size,
+        }
 
     def finalize(self):
         """Compute precision/recall/F1 (when GT is available) and, if
@@ -970,6 +1085,16 @@ def eval_smpl_error(args, model, smpl_model, smpl_layer, save_dir=None):
                     global_per_frame=global_per_frame,
                     has_gt=seq_has_gt,
                 )
+
+                if args.save_replay:
+                    import pickle
+                    bundle = processor.finalize_replay(
+                        smpl_faces=smpl_model.smpl_faces['smpl'],
+                        size=args.size,
+                    )
+                    with open(os.path.join(sample_dir, "replay.pkl"), "wb") as f:
+                        pickle.dump(bundle, f, protocol=pickle.HIGHEST_PROTOCOL)
+                    del bundle
 
                 del processor, dataset, loader, counter, metrics
                 del per_frame_records, global_per_frame
