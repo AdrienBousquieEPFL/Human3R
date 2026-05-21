@@ -8,7 +8,7 @@ from eval.global_human.data_utils import *
 
 def create_emdb(split):
     return {
-        "img_path": "/work/courses/digital_human/team8/EMDB_dataset",
+        "img_path": "/work/courses/digital_human/team8/dataset",
         "dir_path_func": lambda img_path, seq: os.path.join(f"{img_path}/{seq}/images"),
         "seq_list": None,
         "full_seq": True,
@@ -49,6 +49,19 @@ dataset_metadata = {
     },
     "emdb1": create_emdb(1),
     "emdb2": create_emdb(2),
+    "custom": {
+        "img_path": "/work/courses/digital_human/team8/dataset",
+        "dir_path_func": lambda img_path, seq: _custom_dir_path(img_path, seq),
+        "seq_list": None,
+        "full_seq": True,
+        "mask_path_func": lambda filelist: [],
+        "split": "",
+        "subsample": 1,
+        "get_view_func": lambda inputs: _custom_get_view(inputs),
+        "get_seq_func": lambda img_path, split, annots: get_seq_custom(img_path, split, annots),
+        "get_annot_func": lambda img_path, split: get_annot_custom(img_path, split),
+        "is_global": lambda split: True,
+    },
     "rich": {
         "img_path": "/path/to/RICH",
         "dir_path_func": lambda img_path, seq: os.path.join(f"{img_path}/{seq}"),
@@ -318,6 +331,187 @@ def load_view_emdb(img_paths, images, annots, indices):
         })
 
     return images
+
+# --- Custom (mixed-tag) dataset ----------------------------------------
+# The custom dataset reads a user-supplied txt file (path stashed onto
+# ``dataset_metadata["custom"]["seq_list_file"]`` by ``launch.py`` before
+# ``get_seq_list`` runs) listing tagged sequences:
+#
+#     emdb:P2/19_indoor_walk_off_mvs
+#     video:GoodMornin1
+#
+# ``emdb`` sequences go through the standard EMDB GT pipeline.
+# ``video`` sequences have no GT and only prediction-only metrics are
+# computed downstream.
+#
+# Because ``dir_path_func`` and ``get_view_func`` only receive
+# ``(img_path, seq)`` / ``(img_paths, images, annots, indices)`` and not the
+# per-seq tag, we keep a small module-level registry populated by
+# ``get_annot_custom``. Each entry carries the tag plus the EMDB ``data``
+# dict (for emdb-tagged seqs) so the per-frame loader can find it.
+
+_CUSTOM_REGISTRY = {}  # seq_name -> {"tag": "emdb"|"video", "data": dict|None}
+
+
+def _custom_dir_path(img_path, seq):
+    tag = _CUSTOM_REGISTRY.get(seq, {}).get("tag")
+    if tag == "emdb":
+        return os.path.join(img_path, seq, "images")
+    return os.path.join(img_path, seq)
+
+
+def _custom_get_view(inputs):
+    img_paths, images, annots, indices = inputs
+    # Identify the seq via the per-tag layout. EMDB frames live at
+    # ``<root>/<P>/<seq>/images/<frame>`` (seq is the join of the two parts
+    # above ``images``); video frames live at ``<root>/<seq>/<frame>``.
+    parts = img_paths[0].split('/')
+    emdb_seq = '/'.join(parts[-4:-2])
+    video_seq = parts[-2]
+    if emdb_seq in _CUSTOM_REGISTRY:
+        seq = emdb_seq
+    elif video_seq in _CUSTOM_REGISTRY:
+        seq = video_seq
+    else:
+        raise KeyError(
+            f"Could not resolve seq for {img_paths[0]!r}; "
+            f"checked {emdb_seq!r} and {video_seq!r} in registry "
+            f"{list(_CUSTOM_REGISTRY)}"
+        )
+    tag = _CUSTOM_REGISTRY[seq]["tag"]
+    if tag == "emdb":
+        return load_view_emdb(img_paths, images, annots, indices)
+    return load_view_video(img_paths, images, indices, seq)
+
+
+def get_annot_custom(img_path, split):
+    """Build the ``annots`` dict for a custom mixed-tag run.
+
+    The txt file path is read from ``dataset_metadata["custom"]["seq_list_file"]``
+    (stashed there by ``launch.py``). For ``emdb`` lines we load the same
+    pkl ``data`` dict ``get_annot_emdb`` would; for ``video`` lines we just
+    register the tag so the dispatch sites can route correctly.
+    """
+    seq_list_file = dataset_metadata["custom"].get("seq_list_file")
+    if not seq_list_file:
+        raise RuntimeError(
+            "custom dataset requires --seq_list_file; "
+            "expected dataset_metadata['custom']['seq_list_file'] to be set"
+        )
+
+    parsed = parse_seq_list_file(seq_list_file)
+    _CUSTOM_REGISTRY.clear()
+    annots = {}
+
+    # Build a lookup from emdb seq-name (e.g. "P2/19_indoor_walk_off_mvs")
+    # to its pkl path. EMDB_LIST entries look like
+    # "P2/19_indoor_walk_off_mvs/P2_19_indoor_walk_off_mvs_data.pkl".
+    emdb_pkl_by_seq = {}
+    for split_id in (1, 2):
+        for pkl_name in EMDB_LIST[split_id]:
+            seq_name = '/'.join(pkl_name.split('/')[:2])
+            emdb_pkl_by_seq[seq_name] = pkl_name
+
+    emdb_root = "/work/courses/digital_human/team8/dataset"
+
+    for tag, name in parsed:
+        if tag == "emdb":
+            pkl_name = emdb_pkl_by_seq.get(name)
+            if pkl_name is None:
+                raise ValueError(
+                    f"emdb sequence {name!r} not found in EMDB1_LIST/EMDB2_LIST; "
+                    f"expected the short seq form like 'P2/19_indoor_walk_off_mvs'"
+                )
+            data = load_pkl(os.path.join(emdb_root, pkl_name))
+            seq_key = data["name"]
+            annots[seq_key] = data
+            _CUSTOM_REGISTRY[seq_key] = {"tag": "emdb", "data": data}
+        elif tag == "video":
+            _CUSTOM_REGISTRY[name] = {"tag": "video", "data": None}
+            # annots[name] left absent on purpose; video views don't read it.
+        else:
+            raise ValueError(f"unknown tag {tag!r} for {name!r}")
+
+    return annots
+
+
+def get_seq_custom(img_path, split, annots):
+    """Return (seq_list, seq_to_images) for the custom mixed-tag run."""
+    seq_list = []
+    seq_to_images = {}
+    for seq_name, entry in _CUSTOM_REGISTRY.items():
+        if entry["tag"] == "emdb":
+            data = entry["data"]
+            mask = data["mask"]
+            seq_images_dir = os.path.join(img_path, seq_name, "images")
+            all_images = np.array(sorted(os.listdir(seq_images_dir)))
+            seq_to_images[seq_name] = all_images[mask].tolist()
+        else:  # video
+            seq_images_dir = os.path.join(img_path, seq_name)
+            if not os.path.isdir(seq_images_dir):
+                raise FileNotFoundError(
+                    f"video sequence directory not found: {seq_images_dir}"
+                )
+            exts = {".jpg", ".jpeg", ".png"}
+            frames = sorted(
+                f for f in os.listdir(seq_images_dir)
+                if os.path.splitext(f)[1].lower() in exts
+            )
+            if not frames:
+                raise FileNotFoundError(
+                    f"no image frames found in {seq_images_dir}"
+                )
+            seq_to_images[seq_name] = frames
+        seq_list.append(seq_name)
+    return seq_list, seq_to_images
+
+
+def load_view_video(img_paths, images, indices, seq):
+    """Per-frame loader for raw video sequences (no GT).
+
+    Provides identity camera_pose / T_w2c, a sensible fake K derived from
+    image dims, and zero-filled SMPL fields with smpl_mask=False so the
+    standard GT path can run as a no-op (it just populates K_mhmr /
+    img_mhmr on the view, which the inference model needs).
+    """
+    max_humans = 1
+    smpl_key2shape = {
+        'smpl_root_pose_w': (1, 3),
+        'smpl_body_pose': (23, 3),
+        'smpl_shape': (10,),
+        'smpl_transl_w': (3,),
+    }
+
+    for image in images:
+        H, W = image['true_shape'][0]
+        H, W = int(H), int(W)
+        focal = float(max(H, W))
+        intrinsics = np.array([
+            [focal, 0,     W / 2.0],
+            [0,     focal, H / 2.0],
+            [0,     0,     1.0],
+        ], dtype=np.float32)
+
+        T_w2c = np.eye(4, dtype=np.float32)
+        camera_pose = np.eye(4, dtype=np.float32)
+
+        smpl_mask = np.zeros(max_humans, dtype=np.bool_)
+        smpl_dict = {
+            k: np.zeros((max_humans, *shape), dtype=np.float32)
+            for k, shape in smpl_key2shape.items()
+        }
+
+        image.update({
+            'T_w2c': T_w2c,
+            'camera_pose': camera_pose,
+            'intrinsics': intrinsics,
+            'smpl_mask': smpl_mask,
+            'smpl_gender_id': np.asarray(0),  # neutral
+            **smpl_dict,
+        })
+
+    return images
+
 
 def load_view_rich(img_paths, images, annots, indices):
     seq = '/'.join(img_paths[0].split('/')[-4:-1])

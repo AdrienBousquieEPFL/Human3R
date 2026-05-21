@@ -64,6 +64,38 @@ EMDB_NAMES = {1: EMDB1_NAMES, 2: EMDB2_NAMES}
 EMDB_LIST = {1: EMDB1_LIST, 2: EMDB2_LIST}
 
 
+def parse_seq_list_file(path):
+    """Parse a tagged-line txt file describing sequences to evaluate.
+
+    Each non-blank, non-comment line must look like ``<tag>:<name>``.
+    Supported tags: ``emdb`` (full GT pipeline) and ``video`` (no GT).
+
+    Returns a list of (tag, name) tuples in the order they appear in the file.
+    """
+    valid_tags = {"emdb", "video"}
+    parsed = []
+    with open(path, "r") as f:
+        for raw_idx, raw_line in enumerate(f, start=1):
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if ":" not in line:
+                raise ValueError(
+                    f"{path}:{raw_idx}: expected '<tag>:<name>', got {raw_line!r}"
+                )
+            tag, name = line.split(":", 1)
+            tag = tag.strip().lower()
+            name = name.strip()
+            if tag not in valid_tags:
+                raise ValueError(
+                    f"{path}:{raw_idx}: unknown tag {tag!r}; expected one of {sorted(valid_tags)}"
+                )
+            if not name:
+                raise ValueError(f"{path}:{raw_idx}: empty name after tag")
+            parsed.append((tag, name))
+    return parsed
+
+
 def load_pkl(fp):
     annot = pickle.load(open(fp, "rb"))
     # ['gender', 'name', 'emdb1', 'emdb2', 'n_frames', 'good_frames_mask', 'camera', 'smpl', 'kp2d', 'bboxes', 'subfolder']
