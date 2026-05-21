@@ -672,6 +672,68 @@ def compute_jitter(joints, fps=30):
 
     return pred_jitter.cpu().numpy() / 10.0
 
+def compute_self_penetration(verts, faces):
+    """
+    Detect self-intersecting triangles in a single human's SMPL mesh.
+
+    Args:
+        verts: (N, V, 3) tensor — vertex positions for one human
+        faces: (F, 3) int tensor — triangle indices into verts (SMPL topology)
+
+    TODO
+    """
+    from mesh_intersection.bvh_search_tree import BVH
+
+    triangles = verts[:, faces].cuda()
+
+    bvh_model = BVH(max_collisions=8) # TODO: Change to a parameter maybe
+    collisions = bvh_model(triangles)
+    valid = collisions[..., 0] >= 0  # (N, max_collisions) — real-collision mask
+
+    n_collisions_per_human = valid.sum(dim=1).float()   # (N,)
+    max_possible_collisions = collisions.shape[1]
+
+    # Fraction of collisions per maximum possible collisions for each human
+    pct_buffer_filled_per_human = n_collisions_per_human / max_possible_collisions
+    for i, n in enumerate(pct_buffer_filled_per_human):
+        print(f"Human {i} fraction of collisions out of all possible number of collisions: {n.item()}")
+
+    # Number of collisions per human
+    for i, n in enumerate(n_collisions_per_human):
+        print(f"Human {i} collisions: {n.item()}")
+
+    # Fraction of faces that collides out of all the SMPL faces for each human
+    n_total_faces = faces.shape[0]                                       # F (13776 for SMPL)
+    n_unique_faces_per_human = torch.zeros_like(n_collisions_per_human)
+    for h in range(collisions.shape[0]):
+        pairs = collisions[h][valid[h]]                                  # (n_valid_h, 2)
+        n_unique_faces_per_human[h] = torch.unique(pairs.flatten()).numel()
+    pct_faces_colliding_per_human = n_unique_faces_per_human / n_total_faces
+    for i, n in enumerate(pct_faces_colliding_per_human):
+        print(f"Human {i} fraction faces colliding: {n.item()}")
+
+    # Number of faces colliding per human
+    for i, n in enumerate(n_unique_faces_per_human):
+        print(f"Human {i} faces colliding: {n.item()}")
+
+    # Average fraction of collisions out of all possible collisions
+    avg_pct_buffer_filled = pct_buffer_filled_per_human.mean()
+    print(f"Average fraction of collisions out of all possible collisions: {avg_pct_buffer_filled.item()}")
+
+    # Average number of collisions
+    avg_n_collisions = n_collisions_per_human.mean()
+    print(f"Average number of collisions: {avg_n_collisions.item()}")
+
+    # Average fraction of faces that collides out of all the SMPL faces
+    avg_pct_faces_colliding = pct_faces_colliding_per_human.mean()
+    print(f"Average fraction of faces colliding: {avg_pct_faces_colliding.item()}")
+
+    # Average number of faces colliding
+    avg_n_faces_colliding = n_unique_faces_per_human.mean()
+    print(f"Average number of faces colliding: {avg_n_faces_colliding.item()}")
+
+    # Compute the pen amount
+    return "Self penetration compute called"
 
 def compute_foot_sliding(target_verts, pred_verts, thr=1e-2):
     """compute foot sliding error

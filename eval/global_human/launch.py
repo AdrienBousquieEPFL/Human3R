@@ -357,6 +357,8 @@ class EvalChunkProcessor:
                     self.smpl_layer, self.mhmr_img_res, K_to_proj,
                 )
                 pred_v3d_c = self.smpl_model.smplx2smpl @ pred_v3d_c
+                print(f"====== Frame {f_id_global} ======")
+                sp = compute_self_penetration(pred_v3d_c, self.smpl_model.smpl_faces['smpl'])
                 pred_j3d_c = self.smpl_model.j_regressor @ pred_v3d_c
                 pr_j2d = self._perspective_projection(
                     pred_j3d_c, K_to_proj[f_id_local].expand(n_humans_i, -1, -1),
