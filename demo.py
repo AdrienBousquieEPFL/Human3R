@@ -95,6 +95,11 @@ def parse_args():
         help="Save a single scene.pkl with everything the viewer needs, so replay.py can launch the viewer later without re-running inference.",
     )
     parser.add_argument(
+        "--no_viewer",
+        action="store_true",
+        help="Exit after saving outputs instead of launching the interactive viewer.",
+    )
+    parser.add_argument(
         "--eval_vsmpl",
         action="store_true",
         help="Run the VolumetricSMPL penetration metric: query each scene point against the "
@@ -102,31 +107,50 @@ def parse_args():
              "points red in the viewer.",
     )
     parser.add_argument(
-        "--opt_selfpen_begin",
+        "--opt_selfpen", "--opt_selfpen_begin",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="Run begin-only post-process optimization for SMPL-X self-intersection using VolumetricSMPL.",
+        help="Run VolumetricSMPL post-process optimization for SMPL-X self-intersection.",
     )
     parser.add_argument(
-        "--selfpen_begin_steps",
+        "--selfpen_steps", "--selfpen_begin_steps",
         type=int,
         default=10,
-        help="Adam steps for begin-only VolumetricSMPL self-penetration optimization.",
+        help="Adam steps for VolumetricSMPL self-penetration optimization.",
     )
     parser.add_argument(
-        "--selfpen_begin_lr",
+        "--selfpen_lr", "--selfpen_begin_lr",
         type=float,
         default=1e-3,
-        help="Learning rate for begin-only VolumetricSMPL self-penetration optimization.",
+        help="Learning rate for VolumetricSMPL self-penetration optimization.",
     )
     parser.add_argument(
-        "--selfpen_opt_scope",
+        "--selfpen_pose_anchor_weight", "--selfpen_begin_pose_anchor_weight",
+        type=float,
+        default=1.0,
+        help="Weight for the MSE penalty that keeps optimized poses near Human3R poses.",
+    )
+    parser.add_argument(
+        "--selfpen_pose_anchor_weights",
+        type=float,
+        nargs="+",
+        default=None,
+        help="Sweep multiple Human3R pose-anchor weights in one inference run and save one scene per weight.",
+    )
+    parser.add_argument(
+        "--selfpen_scope", "--selfpen_opt_scope",
         choices=("begin", "all"),
         default="begin",
-        help="Optimize only the first valid SMPL frame, or every frame for visual before/after comparison.",
+        help="Optimize the first valid SMPL frame or every frame.",
     )
     parser.add_argument(
-        "--compare_selfpen_begin",
+        "--vsmpl_device", "--selfpen_device",
+        type=str,
+        default=None,
+        help="Device for VolumetricSMPL metric/self-penetration optimization. Defaults to --device.",
+    )
+    parser.add_argument(
+        "--compare_selfpen", "--compare_selfpen_begin",
         action=argparse.BooleanOptionalAction,
         default=True,
         help="Overlay the initial pre-optimization SMPL mesh with the post-processed mesh in the viewer.",
@@ -273,11 +297,14 @@ class ChunkProcessor:
         subsample=1,
         device='cuda',
         compute_vsmpl_metric=False,
-        opt_selfpen_begin=True,
-        selfpen_begin_steps=10,
-        selfpen_begin_lr=1e-3,
-        selfpen_opt_scope="begin",
-        compare_selfpen_begin=True,
+        opt_selfpen=True,
+        selfpen_steps=10,
+        selfpen_lr=1e-3,
+        selfpen_pose_anchor_weight=1.0,
+        selfpen_pose_anchor_weights=None,
+        selfpen_scope="begin",
+        vsmpl_device=None,
+        compare_selfpen=True,
         use_pose=True,
     ):
         from src.dust3r.utils.camera import pose_encoding_to_camera
@@ -311,11 +338,21 @@ class ChunkProcessor:
         self.subsample = subsample
         self.device = device
         self.compute_vsmpl_metric = compute_vsmpl_metric
-        self.opt_selfpen_begin = opt_selfpen_begin
-        self.selfpen_begin_steps = selfpen_begin_steps
-        self.selfpen_begin_lr = selfpen_begin_lr
-        self.selfpen_opt_scope = selfpen_opt_scope
-        self.compare_selfpen_begin = compare_selfpen_begin
+        self.opt_selfpen = opt_selfpen
+        self.selfpen_steps = selfpen_steps
+        self.selfpen_lr = selfpen_lr
+        self.selfpen_pose_anchor_weight = selfpen_pose_anchor_weight
+        if selfpen_pose_anchor_weights is None:
+            self.selfpen_pose_anchor_weights = [float(selfpen_pose_anchor_weight)]
+        else:
+            self.selfpen_pose_anchor_weights = [float(w) for w in selfpen_pose_anchor_weights]
+        self.selfpen_sweep = len(self.selfpen_pose_anchor_weights) > 1
+        self.selfpen_weight_labels = [
+            selfpen_weight_label(w) for w in self.selfpen_pose_anchor_weights
+        ]
+        self.selfpen_scope = selfpen_scope
+        self.vsmpl_device = vsmpl_device or device
+        self.compare_selfpen = compare_selfpen
         self.use_pose = use_pose
 
         # Cross-chunk state.
@@ -323,7 +360,7 @@ class ChunkProcessor:
         self.any_reset_seen = False
         self.prev_chunk_last_reset = False
         self.frame_counter = 0
-        self.selfpen_begin_done = False
+        self.selfpen_first_frame_done = False
 
         # Lazily built on first chunk (need num_betas from a real prediction).
         self.smpl_layer = None
@@ -339,6 +376,12 @@ class ChunkProcessor:
         self.viewer_initial_verts = []
         self.viewer_smpl_id = []
         self.viewer_inside_masks = []
+        self.viewer_verts_by_weight = {
+            label: [] for label in self.selfpen_weight_labels
+        }
+        self.selfpen_stats_by_weight = {
+            label: [] for label in self.selfpen_weight_labels
+        }
         # Per-chunk camera arrays, concatenated in finalize().
         self.cam_focal_chunks = []
         self.cam_pp_chunks = []
@@ -366,17 +409,17 @@ class ChunkProcessor:
             kid=False, person_center='head',
         )
         self.smpl_faces = self.smpl_layer.bm_x.faces
-        if self.compute_vsmpl_metric or self.opt_selfpen_begin:
-            self._attach_pretrained_volume(self.smpl_layer.bm_x, self.device)
+        if self.compute_vsmpl_metric or self.opt_selfpen:
+            self._attach_pretrained_volume(self.smpl_layer.bm_x, self.vsmpl_device)
             self.vol_device = next(self.smpl_layer.bm_x.volume.parameters()).device
             self.smpl_layer.to(self.vol_device)
         else:
             self.vol_device = "cpu"
 
     def _should_optimize_selfpen(self):
-        if not self.opt_selfpen_begin or self.selfpen_begin_steps <= 0:
+        if not self.opt_selfpen or self.selfpen_steps <= 0:
             return False
-        return self.selfpen_opt_scope == "all" or not self.selfpen_begin_done
+        return self.selfpen_scope == "all" or not self.selfpen_first_frame_done
 
     def _optimize_selfpen(self, pose, shape, expression, f_id_global):
         if (
@@ -385,19 +428,22 @@ class ChunkProcessor:
         ):
             return pose
 
-        if self.selfpen_opt_scope == "begin":
-            self.selfpen_begin_done = True
+        if self.selfpen_scope == "begin":
+            self.selfpen_first_frame_done = True
         opt_pose, stats = self._optimize_smpl_selfpen(
             self.smpl_layer.bm_x,
             pose,
             shape,
             expression,
-            steps=self.selfpen_begin_steps,
-            lr=self.selfpen_begin_lr,
+            steps=self.selfpen_steps,
+            lr=self.selfpen_lr,
+            pose_anchor_weight=self.selfpen_pose_anchor_weight,
         )
         print(
             f"[VolumetricSMPL:selfpen] Frame {f_id_global:06d}: "
-            f"{stats['initial_loss']:.6f} -> {stats['final_loss']:.6f} "
+            f"{stats['initial_loss']:.6f} -> {stats['final_loss']:.6f}, "
+            f"pose_mse={stats['final_pose_mse']:.6e}, "
+            f"max_delta={stats['max_abs_pose_delta']:.6f} "
             f"in {stats['steps']} steps on {stats['device']}"
         )
         return opt_pose
@@ -524,7 +570,7 @@ class ChunkProcessor:
         smpl_faces = self.smpl_faces
         vol_device = self.vol_device
 
-        if self.compute_vsmpl_metric or self.opt_selfpen_begin:
+        if self.compute_vsmpl_metric or self.opt_selfpen:
             intrinsics_dev = intrinsics_tosave.to(vol_device)
             pts3ds_other_dev = pts3ds_other_tosave.to(vol_device)
             pr_poses_dev = [p.to(vol_device) for p in pr_poses]
@@ -550,7 +596,7 @@ class ChunkProcessor:
             if n_humans_i > 0:
                 initial_vert_world = None
                 should_optimize_selfpen = self._should_optimize_selfpen()
-                if self.compare_selfpen_begin and should_optimize_selfpen:
+                if self.compare_selfpen and should_optimize_selfpen:
                     _t = time.time()
                     with torch.no_grad():
                         initial_smpl_out = smpl_layer(
@@ -943,11 +989,14 @@ def run_inference(args):
         subsample=args.subsample,
         device=device,
         compute_vsmpl_metric=args.eval_vsmpl,
-        opt_selfpen_begin=args.opt_selfpen_begin,
-        selfpen_begin_steps=args.selfpen_begin_steps,
-        selfpen_begin_lr=args.selfpen_begin_lr,
-        selfpen_opt_scope=args.selfpen_opt_scope,
-        compare_selfpen_begin=args.compare_selfpen_begin,
+        opt_selfpen=args.opt_selfpen,
+        selfpen_steps=args.selfpen_steps,
+        selfpen_lr=args.selfpen_lr,
+        selfpen_pose_anchor_weight=args.selfpen_pose_anchor_weight,
+        selfpen_pose_anchor_weights=args.selfpen_pose_anchor_weights,
+        selfpen_scope=args.selfpen_scope,
+        vsmpl_device=args.vsmpl_device,
+        compare_selfpen=args.compare_selfpen,
         use_pose=True,
     )
     start_time = time.time()
@@ -1027,6 +1076,7 @@ def run_inference(args):
             colors_to_vis[i][0][m] = red
 
     if args.save_scene:
+        import csv
         import pickle
         os.makedirs(args.output_dir, exist_ok=True)
         scene_path = os.path.join(args.output_dir, "scene.pkl")
@@ -1046,6 +1096,10 @@ def run_inference(args):
             pickle.dump(scene_bundle, f, protocol=pickle.HIGHEST_PROTOCOL)
         print(f"Scene bundle saved to {scene_path}")
 
+    if args.no_viewer:
+        print("Skipping Human3R viewer because --no_viewer was set.")
+        return
+
     # Create and run the point cloud viewer.
     print("Launching Human3R viewer...")
     t0 = time.time()
@@ -1060,13 +1114,13 @@ def run_inference(args):
         msks_to_vis,
         gt_smpl_verts=(
             initial_verts_to_vis
-            if args.compare_selfpen_begin and args.opt_selfpen_begin
+            if args.compare_selfpen and args.opt_selfpen
             else None
         ),
         device=device,
         edge_color_list=edge_colors,
         show_camera=True,
-        show_gt_smpl=args.compare_selfpen_begin and args.opt_selfpen_begin,
+        show_gt_smpl=args.compare_selfpen and args.opt_selfpen,
         gt_smpl_label="Initial SMPL",
         vis_threshold=args.vis_threshold,
         msk_threshold=args.msk_threshold,

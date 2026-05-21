@@ -65,11 +65,21 @@ def optimize_smpl_selfpen(
     expression=None,
     steps=10,
     lr=1e-3,
+    pose_anchor_weight=1.0,
     optimize_device="cpu",
 ):
-    """Post-optimize SMPL-X pose with only the VolumetricSMPL selfpen loss."""
+    """Post-optimize SMPL-X pose while staying close to the Human3R pose."""
     if steps <= 0 or pose.shape[0] == 0:
-        return pose, {"initial_loss": 0.0, "final_loss": 0.0, "steps": 0}
+        return pose, {
+            "initial_loss": 0.0,
+            "final_loss": 0.0,
+            "initial_pose_mse": 0.0,
+            "final_pose_mse": 0.0,
+            "max_abs_pose_delta": 0.0,
+            "pose_anchor_weight": pose_anchor_weight,
+            "steps": 0,
+            "device": str(optimize_device),
+        }
 
     output_device = pose.device
     original_device = next(smplx_layer.parameters()).device
@@ -77,7 +87,8 @@ def optimize_smpl_selfpen(
 
     smplx_layer.volume.detach_cache()
     smplx_layer.to(optimize_device)
-    opt_pose = pose.detach().to(optimize_device).clone().requires_grad_(True)
+    pose_anchor = pose.detach().to(optimize_device)
+    opt_pose = pose_anchor.clone().requires_grad_(True)
     shape = shape.detach().to(optimize_device)
     expression = (
         expression.detach().to(optimize_device) if expression is not None else None
@@ -85,6 +96,9 @@ def optimize_smpl_selfpen(
     optimizer = torch.optim.Adam([opt_pose], lr=lr)
     initial_loss = None
     final_loss = None
+    initial_pose_mse = 0.0
+    final_pose_mse = 0.0
+    max_abs_pose_delta = 0.0
     n_steps = 0
 
     was_training = smplx_layer.training
@@ -93,17 +107,30 @@ def optimize_smpl_selfpen(
         with torch.enable_grad():
             for _ in range(steps):
                 optimizer.zero_grad(set_to_none=True)
-                loss = volumetric_smpl_selfpen_loss(
+                selfpen_loss = volumetric_smpl_selfpen_loss(
                     smplx_layer, opt_pose, shape, expression
                 )
+                pose_anchor_loss = (opt_pose - pose_anchor).square().mean()
+                loss = selfpen_loss + pose_anchor_weight * pose_anchor_loss
                 if initial_loss is None:
-                    initial_loss = float(loss.detach().cpu())
-                final_loss = float(loss.detach().cpu())
+                    initial_loss = float(selfpen_loss.detach().cpu())
+                    initial_pose_mse = float(pose_anchor_loss.detach().cpu())
+                final_loss = float(selfpen_loss.detach().cpu())
+                final_pose_mse = float(pose_anchor_loss.detach().cpu())
                 if not torch.isfinite(loss) or final_loss <= 1e-8:
                     break
                 loss.backward()
                 optimizer.step()
                 n_steps += 1
+        if initial_loss is not None:
+            final_loss = float(
+                volumetric_smpl_selfpen_loss(
+                    smplx_layer, opt_pose, shape, expression
+                ).detach().cpu()
+            )
+            pose_delta = opt_pose.detach() - pose_anchor
+            final_pose_mse = float(pose_delta.square().mean().detach().cpu())
+            max_abs_pose_delta = float(pose_delta.abs().max().detach().cpu())
     finally:
         if was_training:
             smplx_layer.train()
@@ -113,6 +140,10 @@ def optimize_smpl_selfpen(
     return opt_pose.detach().to(output_device), {
         "initial_loss": 0.0 if initial_loss is None else initial_loss,
         "final_loss": 0.0 if final_loss is None else final_loss,
+        "initial_pose_mse": initial_pose_mse,
+        "final_pose_mse": final_pose_mse,
+        "max_abs_pose_delta": max_abs_pose_delta,
+        "pose_anchor_weight": pose_anchor_weight,
         "steps": n_steps,
         "device": str(optimize_device),
     }
