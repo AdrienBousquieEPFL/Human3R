@@ -70,6 +70,12 @@ def get_args_parser():
         help="If set, truncate each sequence's filelist to this many frames "
              "(verification convenience; leave unset for normal runs).",
     )
+    parser.add_argument(
+        "--seq_list_file", type=str, default=None,
+        help="Path to a txt file with tagged sequences (one per line, e.g. "
+             "'emdb:P2/19_indoor_walk_off_mvs' or 'video:GoodMornin1'). "
+             "Required when --eval_dataset is 'custom'.",
+    )
     return parser
 
 def get_seq_list(metadata, img_path):
@@ -171,7 +177,7 @@ class EvalChunkProcessor:
 
     def __init__(
         self, args, smpl_model, smpl_layer, pelvis_idx, mhmr_img_res,
-        is_global, save_dir, seq, subsample, filelist=None,
+        is_global, save_dir, seq, subsample, filelist=None, has_gt=True,
     ):
         from dust3r.utils.streaming import streaming_pose_recovery
         from dust3r.utils.camera import pose_encoding_to_camera
@@ -201,6 +207,7 @@ class EvalChunkProcessor:
         self.seq = seq
         self.subsample = subsample
         self.filelist = filelist
+        self.has_gt = has_gt
 
         # Cross-chunk state.
         self.pose_base = torch.eye(4)
@@ -358,35 +365,46 @@ class EvalChunkProcessor:
                 pred_v3d_c = torch.empty(0, 6890, 3, dtype=torch.float32)
                 pr_j2d = torch.empty(0, 24, 2, dtype=torch.float32)
 
-            bestMatch, update = match_2d(pr_j2d, gt['j2d'][f_id_local])
-            self.counter.update(update)
+            if self.has_gt:
+                bestMatch, update = match_2d(pr_j2d, gt['j2d'][f_id_local])
+                self.counter.update(update)
+            else:
+                # No GT: treat every predicted human as its own match so
+                # the downstream pred-only metrics (jitter, ...) run.
+                bestMatch = (
+                    np.stack([np.arange(n_humans_i)] * 2, axis=1)
+                    if n_humans_i > 0 else np.empty((0, 2), dtype=int)
+                )
 
             if len(bestMatch) > 0:
                 self.counter.update({'n_human': len(bestMatch)})
                 pid, gid = bestMatch[:, 0], bestMatch[:, 1]
 
-                camcoord_batch = {
-                    "pred_j3d": pred_j3d_c[pid],
-                    "target_j3d": gt['j3d_c'][f_id_local][gid],
-                    "pred_v3d": pred_v3d_c[pid],
-                    "target_v3d": gt['v3d_c'][f_id_local][gid],
-                }
-                camcoord_metrics = eval_camcoord(camcoord_batch, self.pelvis_idx)
-                for k, v in camcoord_metrics.items():
-                    self.metrics[k].append(v)
+                if self.has_gt:
+                    camcoord_batch = {
+                        "pred_j3d": pred_j3d_c[pid],
+                        "target_j3d": gt['j3d_c'][f_id_local][gid],
+                        "pred_v3d": pred_v3d_c[pid],
+                        "target_v3d": gt['v3d_c'][f_id_local][gid],
+                    }
+                    camcoord_metrics = eval_camcoord(camcoord_batch, self.pelvis_idx)
+                    for k, v in camcoord_metrics.items():
+                        self.metrics[k].append(v)
 
                 if self.is_global:
                     expand = lambda x: x.expand(len(bestMatch), -1, -1)
-                    self.global_batch.append({
+                    entry = {
                         "pred_j3d": self._geotrf(
                             expand(T_c2w[f_id_local]), pred_j3d_c[pid],
                         ),
-                        "target_j3d": gt['j3d_w'][f_id_local][gid],
                         "pred_v3d": self._geotrf(
                             expand(T_c2w[f_id_local]), pred_v3d_c[pid],
                         ),
-                        "target_v3d": gt['v3d_w'][f_id_local][gid],
-                    })
+                    }
+                    if self.has_gt:
+                        entry["target_j3d"] = gt['j3d_w'][f_id_local][gid]
+                        entry["target_v3d"] = gt['v3d_w'][f_id_local][gid]
+                    self.global_batch.append(entry)
 
             if self.args.save:
                 color = 0.5 * (gt['img'][f_id_local].permute(1, 2, 0) + 1.0)
@@ -421,19 +439,21 @@ class EvalChunkProcessor:
                         os.path.join(out_dir, "smpl", f"pred_{f_id_global:06d}.npy"),
                         pred_v3d_c[pid],
                     )
-                    np.save(
-                        os.path.join(out_dir, "smpl", f"gt_{f_id_global:06d}.npy"),
-                        gt['v3d_c'][f_id_local][gid],
-                    )
+                    if self.has_gt:
+                        np.save(
+                            os.path.join(out_dir, "smpl", f"gt_{f_id_global:06d}.npy"),
+                            gt['v3d_c'][f_id_local][gid],
+                        )
                 else:
                     np.save(
                         os.path.join(out_dir, "smpl", f"pred_{f_id_global:06d}.npy"),
                         pred_v3d_c,
                     )
-                    np.save(
-                        os.path.join(out_dir, "smpl", f"gt_{f_id_global:06d}.npy"),
-                        gt['v3d_c'][f_id_local],
-                    )
+                    if self.has_gt:
+                        np.save(
+                            os.path.join(out_dir, "smpl", f"gt_{f_id_global:06d}.npy"),
+                            gt['v3d_c'][f_id_local],
+                        )
 
             if self.args.vis:
                 img_path = (
@@ -456,17 +476,21 @@ class EvalChunkProcessor:
         self.frame_counter += B
 
     def finalize(self):
-        """Compute precision/recall/F1 and (if is_global) eval_global on the
-        accumulated buffer. Returns (counter, metrics) for write_log."""
-        self.metrics['precision'], self.metrics['recall'], self.metrics['f1_score'] = compute_prf1(
-            self.counter['count'], self.counter['miss'], self.counter['fp'],
-        )
+        """Compute precision/recall/F1 (when GT is available) and, if
+        is_global, eval_global on the accumulated buffer. Returns
+        (counter, metrics) for write_log."""
+        if self.has_gt:
+            self.metrics['precision'], self.metrics['recall'], self.metrics['f1_score'] = compute_prf1(
+                self.counter['count'], self.counter['miss'], self.counter['fp'],
+            )
         if self.is_global and self.global_batch:
             global_batch_cat = {
                 k: torch.cat([b[k] for b in self.global_batch])
                 for k in self.global_batch[0]
             }
-            global_metrics = eval_global(global_batch_cat, self.subsample)
+            global_metrics = eval_global(
+                global_batch_cat, self.subsample, pred_only=not self.has_gt,
+            )
             for k, v in global_metrics.items():
                 self.metrics[k].append(v)
         return self.counter, self.metrics
@@ -481,6 +505,14 @@ def eval_smpl_error(args, model, smpl_model, smpl_layer, save_dir=None):
     subsample = metadata.get("subsample", 1)
     is_global = metadata["is_global"](metadata.get("split", ""))
     pelvis_idx = smpl_model.pelvis_idx
+
+    if args.eval_dataset == "custom":
+        if not args.seq_list_file:
+            raise RuntimeError(
+                "--seq_list_file is required when --eval_dataset is 'custom'"
+            )
+        metadata["seq_list_file"] = args.seq_list_file
+        from eval.global_human.metadata import _CUSTOM_REGISTRY
 
     seq_list, seq_to_images, annots = get_seq_list(metadata, img_path)
 
@@ -529,11 +561,24 @@ def eval_smpl_error(args, model, smpl_model, smpl_layer, save_dir=None):
                     collate_fn=lambda x: x,
                 )
 
+                # Per-sequence has_gt + dataset hint used for the GT-enrichment
+                # call. For the 'custom' dataset, lines tagged 'video' have no
+                # GT; EMDB-tagged lines reuse the EMDB GT path. Video frames
+                # still need K_mhmr / img_mhmr from update_smpl_gt_eval, so
+                # we route them through the emdb path with an empty smpl_mask
+                # (no-op SMPL forward).
+                if args.eval_dataset == "custom":
+                    seq_has_gt = _CUSTOM_REGISTRY[seq]["tag"] == "emdb"
+                    gt_dataset_hint = "emdb2"
+                else:
+                    seq_has_gt = True
+                    gt_dataset_hint = args.eval_dataset
+
                 processor = EvalChunkProcessor(
                     args=args, smpl_model=smpl_model, smpl_layer=smpl_layer,
                     pelvis_idx=pelvis_idx, mhmr_img_res=mhmr_img_res,
                     is_global=is_global, save_dir=save_dir, seq=seq,
-                    subsample=subsample, filelist=filelist,
+                    subsample=subsample, filelist=filelist, has_gt=seq_has_gt,
                 )
 
                 # Streaming inference + chunk processing. Per-frame: enrich GT
@@ -543,7 +588,7 @@ def eval_smpl_error(args, model, smpl_model, smpl_layer, save_dir=None):
                 chunk_pred, chunk_views = [], []
                 with torch.no_grad(), torch.amp.autocast('cuda', enabled=False):
                     for view in frame_iter_from_loader(loader):
-                        smpl_model.update_smpl_gt_eval([view], args.eval_dataset)
+                        smpl_model.update_smpl_gt_eval([view], gt_dataset_hint)
                         inf_view = {k: view[k] for k in keep_keys if k in view}
                         res, state_args, trackers = model.forward_step(
                             inf_view, device,

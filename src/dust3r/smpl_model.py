@@ -73,6 +73,15 @@ class SMPLModel(object):
     def forward_smpl(self, dataset, smpl_dict, smpl_mask):
         nhv = int(smpl_mask.sum())
 
+        if nhv == 0:
+            # smplx's lbs() can't reshape an empty pose tensor; short-circuit
+            # to empty outputs so callers with no visible humans (e.g. raw
+            # video frames in the 'custom' dataset) don't crash.
+            device = smpl_mask.device
+            verts = torch.zeros(0, 6890, 3, device=device)
+            jts = torch.zeros(0, self.j_regressor.shape[0], 3, device=device)
+            return verts, jts
+
         if dataset in ['bedlam']:
             out = self.smplx_neutral_11(
                 global_orient=smpl_dict['smplx_root_pose'][smpl_mask].reshape(-1, 3),
