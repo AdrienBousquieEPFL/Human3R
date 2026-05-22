@@ -4,7 +4,8 @@ set -e
 
 seq_list_file="eval/global_human/seq_list.txt"
 run_name="eval"
-save_replay=1
+save_replay=0
+opt_selfpen=0
 output_root="/work/courses/digital_human/team8/evaluations"
 
 show_help() {
@@ -21,6 +22,10 @@ Options (all optional, both '--key value' and '--key=value' work):
   --save_replay         write <sample>/replay.pkl for use with replay.py
                         (default: on)
   --no_save_replay      disable replay.pkl writing
+  --opt_selfpen         run VolumetricSMPL post-process optimization on
+                        SMPL-X poses (scope=all) before metric computation
+                        (default: off)
+  --no_opt_selfpen      disable selfpen post-process
   -h, --help            show this message
 
 <seq_list.txt> lists tagged sequences, one per line:
@@ -40,6 +45,8 @@ while [ $# -gt 0 ]; do
         --output=*)        output_root="${1#*=}"; shift ;;
         --save_replay)     save_replay=1; shift ;;
         --no_save_replay)  save_replay=0; shift ;;
+        --opt_selfpen)     opt_selfpen=1; shift ;;
+        --no_opt_selfpen)  opt_selfpen=0; shift ;;
         -h|--help)         show_help; exit 0 ;;
         *)
             echo "Unknown argument: $1"
@@ -67,6 +74,9 @@ echo "$output_dir"
 extra_args=()
 if [ "$save_replay" = "1" ]; then
     extra_args+=(--save_replay)
+fi
+if [ "$opt_selfpen" = "1" ]; then
+    extra_args+=(--opt_selfpen --selfpen_scope all)
 fi
 
 accelerate launch --num_processes 1 --main_process_port 29551 eval/global_human/launch.py \

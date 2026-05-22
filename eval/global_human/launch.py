@@ -83,6 +83,32 @@ def get_args_parser():
              "'emdb:P2/19_indoor_walk_off_mvs' or 'video:GoodMornin1'). "
              "Required when --eval_dataset is 'custom'.",
     )
+    parser.add_argument(
+        "--opt_selfpen", action=argparse.BooleanOptionalAction, default=False,
+        help="Run VolumetricSMPL post-process optimization on SMPL-X poses to "
+             "reduce self-penetration before metric computation.",
+    )
+    parser.add_argument(
+        "--selfpen_steps", type=int, default=10,
+        help="Adam steps for VolumetricSMPL self-penetration optimization.",
+    )
+    parser.add_argument(
+        "--selfpen_lr", type=float, default=1e-3,
+        help="Learning rate for VolumetricSMPL self-penetration optimization.",
+    )
+    parser.add_argument(
+        "--selfpen_pose_anchor_weight", type=float, default=1.0,
+        help="Weight for the MSE penalty that keeps optimized poses near "
+             "the Human3R-predicted poses.",
+    )
+    parser.add_argument(
+        "--selfpen_scope", choices=("begin", "all"), default="all",
+        help="Optimize only the first valid SMPL frame ('begin') or every frame ('all').",
+    )
+    parser.add_argument(
+        "--vsmpl_device", type=str, default=None,
+        help="Device for VolumetricSMPL optimization. Defaults to --device.",
+    )
     return parser
 
 def get_seq_list(metadata, img_path):
@@ -176,10 +202,15 @@ _CSV_PER_HUMAN_COLS = [
     "sp_n_faces_colliding", "sp_frac_faces_colliding",
 ]
 _CSV_GLOBAL_COLS = ["wa2_mpjpe", "waa_mpjpe", "rte", "rte_scaled", "jitter"]
+_CSV_INTER_COLS = [
+    "ip_n_collisions", "ip_frac_buffer_filled",
+    "ip_n_faces_colliding", "ip_frac_faces_colliding",
+]
 _CSV_HEADER = (
     ["frame_idx", "img_basename", "human_id", "gid", "matched"]
     + _CSV_PER_HUMAN_COLS
     + _CSV_GLOBAL_COLS
+    + _CSV_INTER_COLS
 )
 _SUMMARY_KEYS = [
     "ca_pve", "pa_pve", "me_pve",
@@ -187,6 +218,8 @@ _SUMMARY_KEYS = [
     "wa2_mpjpe", "waa_mpjpe", "rte", "rte_scaled", "jitter", "fs",
     "sp_n_collisions", "sp_frac_buffer_filled",
     "sp_n_faces_colliding", "sp_frac_faces_colliding",
+    "ip_n_collisions", "ip_frac_buffer_filled",
+    "ip_n_faces_colliding", "ip_frac_faces_colliding",
     "precision", "recall", "f1_score",
 ]
 
@@ -241,7 +274,10 @@ def _align_global_to_frames(global_metrics, frame_idx_list):
             for f, d in out.items()}
 
 
-_FRAC_AS_PCT_KEYS = {"sp_frac_buffer_filled", "sp_frac_faces_colliding"}
+_FRAC_AS_PCT_KEYS = {
+    "sp_frac_buffer_filled", "sp_frac_faces_colliding",
+    "ip_frac_buffer_filled", "ip_frac_faces_colliding",
+}
 
 
 def _summarize_metrics(metrics, counter):
@@ -275,11 +311,49 @@ def _summarize_metrics(metrics, counter):
     return total_humans, out
 
 
+_CSV_INTERPEN_PERFRAME_COLS = (
+    ["frame_idx", "img_basename", "human_i", "human_j"] + _CSV_INTER_COLS
+)
+
+
+def write_interpen_per_frame(sample_dir, per_frame_records):
+    """One row per (frame, human-pair) of inter-penetration metrics.
+
+    Pair order matches itertools.combinations(range(n_pred), 2), which is
+    what compute_hh_inter_penetration uses to fill its (P,) arrays."""
+    import csv
+    from itertools import combinations
+
+    cols = _CSV_INTERPEN_PERFRAME_COLS
+    out_path = os.path.join(sample_dir, "metrics_interpen_perframe.csv")
+    with open(out_path, "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(cols)
+        for rec in per_frame_records:
+            ip = rec.get("ip")
+            n_pred = rec["n_pred"]
+            if ip is None or n_pred < 2:
+                continue
+            pairs = list(combinations(range(n_pred), 2))
+            for p_idx, (i, j) in enumerate(pairs):
+                row = {c: "" for c in cols}
+                row["frame_idx"] = rec["frame_idx"]
+                row["img_basename"] = rec["img_basename"]
+                row["human_i"] = i
+                row["human_j"] = j
+                for name in _CSV_INTER_COLS:
+                    arr = ip.get(name)
+                    if arr is not None and p_idx < len(arr):
+                        row[name] = float(arr[p_idx])
+                w.writerow([row[c] for c in cols])
+
+
 def write_sample_artefacts(
     sample_dir, sample_id, sample_tag, counter, metrics,
     per_frame_records, global_per_frame, has_gt,
 ):
-    """Write metrics_per_frame.csv + summary.txt for one sample."""
+    """Write metrics_per_frame.csv + metrics_interpen_perframe.csv + summary.txt
+    for one sample."""
     import csv
 
     csv_path = os.path.join(sample_dir, "metrics_per_frame.csv")
@@ -292,6 +366,7 @@ def write_sample_artefacts(
             n_pred = rec["n_pred"]
             n_matched = rec["n_matched"]
             sp = rec["sp"] or {}
+            ip = rec.get("ip") or {}
             camcoord = rec["camcoord"] or {}
             matched_pid = rec["matched_pid"]
             matched_gid = rec["matched_gid"]
@@ -332,6 +407,10 @@ def write_sample_artefacts(
                 arr = sp.get(name)
                 if arr is not None and len(arr) > 0:
                     agg[name] = float(np.mean(arr))
+            for name in _CSV_INTER_COLS:
+                arr = ip.get(name)
+                if arr is not None and len(arr) > 0:
+                    agg[name] = float(np.mean(arr))
             if has_gt and camcoord:
                 for name in ("me_mpjpe", "ca_mpjpe", "pa_mpjpe",
                              "me_pve", "ca_pve", "pa_pve", "rt_error"):
@@ -343,6 +422,8 @@ def write_sample_artefacts(
                 if name in g:
                     agg[name] = g[name]
             w.writerow([agg[c] for c in _CSV_HEADER])
+
+    write_interpen_per_frame(sample_dir, per_frame_records)
 
     total_humans, summary_vals = _summarize_metrics(metrics, counter)
     n_frames = len(per_frame_records)
@@ -481,13 +562,17 @@ class EvalChunkProcessor:
     ):
         from dust3r.utils.streaming import streaming_pose_recovery
         from dust3r.utils.camera import pose_encoding_to_camera
-        from dust3r.post_process import estimate_focal_knowing_depth
+        from dust3r.post_process import (
+            estimate_focal_knowing_depth,
+            maybe_optimize_selfpen,
+        )
         from dust3r.utils.image import unpad_image
         from dust3r.utils.geometry import perspective_projection, geotrf
 
         self._streaming_pose_recovery = streaming_pose_recovery
         self._pose_encoding_to_camera = pose_encoding_to_camera
         self._estimate_focal_knowing_depth = estimate_focal_knowing_depth
+        self._maybe_optimize_selfpen = maybe_optimize_selfpen
         self._unpad_image = unpad_image
         self._perspective_projection = perspective_projection
         self._geotrf = geotrf
@@ -514,6 +599,17 @@ class EvalChunkProcessor:
         self.any_reset_seen = False
         self.prev_chunk_last_reset = False
         self.frame_counter = 0
+        self.selfpen_first_frame_done = False
+
+        # VolumetricSMPL self-penetration post-optimization config.
+        self.opt_selfpen = getattr(args, "opt_selfpen", False)
+        self.selfpen_steps = getattr(args, "selfpen_steps", 10)
+        self.selfpen_lr = getattr(args, "selfpen_lr", 1e-3)
+        self.selfpen_pose_anchor_weight = getattr(
+            args, "selfpen_pose_anchor_weight", 1.0,
+        )
+        self.selfpen_scope = getattr(args, "selfpen_scope", "all")
+        self.vsmpl_device = args.vsmpl_device
 
         # Accumulators across chunks.
         self.counter = Counter()
@@ -674,17 +770,43 @@ class EvalChunkProcessor:
             n_humans_i = pred['shape'][f_id_local].shape[0]
 
             sp_dict = None
+            ip_dict = None
             if n_humans_i > 0:
+                pred['rotvec'][f_id_local], self.selfpen_first_frame_done = (
+                    self._maybe_optimize_selfpen(
+                        self.smpl_layer.bm_x,
+                        pred['rotvec'][f_id_local],
+                        pred['shape'][f_id_local],
+                        pred['expression'][f_id_local],
+                        enabled=self.opt_selfpen,
+                        scope=self.selfpen_scope,
+                        first_frame_done=self.selfpen_first_frame_done,
+                        steps=self.selfpen_steps,
+                        lr=self.selfpen_lr,
+                        pose_anchor_weight=self.selfpen_pose_anchor_weight,
+                        optimize_device=self.vsmpl_device,
+                        frame_idx=f_id_global,
+                        log=False,
+                    )
+                )
                 pred_v3d_c = get_pred_smpl(
                     pred, gt, f_id_local, self.args.is_naive,
                     self.smpl_layer, self.mhmr_img_res, K_to_proj,
                 )
                 pred_v3d_c = self.smpl_model.smplx2smpl @ pred_v3d_c
-                sp_dict = compute_self_penetration(
-                    pred_v3d_c, self.smpl_model.smpl_faces['smpl']
+                sp_dict, sp_faces = compute_self_penetration(
+                    pred_v3d_c, self.smpl_model.smpl_faces['smpl'],
+                    return_face_indices=True,
                 )
                 for k, v in sp_dict.items():
                     self.metrics[k].append(v)
+                if n_humans_i >= 2:
+                    ip_dict = compute_hh_inter_penetration(
+                        pred_v3d_c, self.smpl_model.smpl_faces['smpl'],
+                        sp_faces,
+                    )
+                    for k, v in ip_dict.items():
+                        self.metrics[k].append(v)
                 pred_j3d_c = self.smpl_model.j_regressor @ pred_v3d_c
                 pr_j2d = self._perspective_projection(
                     pred_j3d_c, K_to_proj[f_id_local].expand(n_humans_i, -1, -1),
@@ -749,6 +871,7 @@ class EvalChunkProcessor:
                 "n_pred": int(n_humans_i),
                 "n_matched": int(len(bestMatch)),
                 "sp": sp_dict,                  # per-predicted-human dict or None
+                "ip": ip_dict,                  # per-pair dict or None (n_humans>=2)
                 "camcoord": camcoord_metrics,   # per-matched-human dict or None
                 "matched_pid": (bestMatch[:, 0].astype(int)
                                 if len(bestMatch) > 0 else np.empty(0, dtype=int)),
@@ -1155,37 +1278,13 @@ if __name__ == "__main__":
     from dust3r.post_process import estimate_focal_knowing_depth
     from dust3r.model import ARCroco3DStereo
     from dust3r.utils.camera import pose_encoding_to_camera
-    from dust3r.utils.geometry import weighted_procrustes, to_euclidean_dist, matrix_cumprod
+    from dust3r.utils.geometry import to_euclidean_dist
     from dust3r.smpl_model import SMPLModel
     from dust3r.utils import SMPL_Layer
     from dust3r.utils.image import unpad_image
 
     args.no_crop = False
 
-    def recover_cam_params(pts3ds_self, pts3ds_other, conf_self, conf_other):
-        B, H, W, _ = pts3ds_self.shape
-        pp = (
-            torch.tensor([W // 2, H // 2], device=pts3ds_self.device)
-            .float()
-            .repeat(B, 1)
-            .reshape(B, 1, 2)
-        )
-        focal = estimate_focal_knowing_depth(pts3ds_self, pp, focal_mode="weiszfeld")
-
-        pts3ds_self = pts3ds_self.reshape(B, -1, 3)
-        pts3ds_other = pts3ds_other.reshape(B, -1, 3)
-        conf_self = conf_self.reshape(B, -1)
-        conf_other = conf_other.reshape(B, -1)
-        # weighted procrustes
-        c2w = weighted_procrustes(
-            pts3ds_self,
-            pts3ds_other,
-            torch.log(conf_self) * torch.log(conf_other),
-            use_weights=True,
-            return_T=True,
-        )
-        return c2w, focal, pp.reshape(B, 2)
-    
     def _crop_resize(image, intrinsics, crop_res):
         import dust3r.datasets.utils.cropping as cropping
         from dust3r.utils.image import ImgNorm
@@ -1325,7 +1424,20 @@ if __name__ == "__main__":
     smpl_layer = SMPL_Layer(type='smplx',
                             gender='neutral',
                             num_betas=10,
-                            kid=False, 
+                            kid=False,
                             person_center='head')
+
+    # Resolve VSMPL device once so the processor and the attach call agree.
+    args.vsmpl_device = args.vsmpl_device or args.device
+
+    # VolumetricSMPL is only needed for the Adam self-pen optimization loop.
+    if args.opt_selfpen:
+        from dust3r.post_process import attach_pretrained_volume
+        attach_pretrained_volume(smpl_layer.bm_x, args.vsmpl_device)
+    # The eval pipeline's SMPL forward (get_pred_smpl) consumes CPU tensors,
+    # so keep the layer on CPU. optimize_smpl_selfpen temporarily moves the
+    # whole layer (body + volume) to vsmpl_device for the Adam loop and
+    # restores it to CPU before returning.
+    smpl_layer.to("cpu")
 
     eval_smpl_error(args, model, smpl_model, smpl_layer, save_dir=args.output_dir)

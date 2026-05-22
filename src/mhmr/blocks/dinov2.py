@@ -9,7 +9,13 @@ class Dinov2Backbone(nn.Module):
     def __init__(self, name='dinov2_vitb14', pretrained=False, *args, **kwargs):
         super().__init__()
         self.name = name
-        self.encoder = torch.hub.load('facebookresearch/dinov2', self.name, pretrained=pretrained)
+        self.encoder = torch.hub.load(
+            'facebookresearch/dinov2', self.name,
+            pretrained=pretrained,
+            source='github',
+            trust_repo=True,
+            skip_validation=True,
+        )
         self.patch_size = self.encoder.patch_size
         self.embed_dim = self.encoder.embed_dim
 

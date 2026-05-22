@@ -311,7 +311,8 @@ class ChunkProcessor:
         from src.dust3r.post_process import (
             attach_pretrained_volume,
             estimate_focal_knowing_depth,
-            optimize_smpl_selfpen,
+            maybe_optimize_selfpen,
+            should_optimize_selfpen,
         )
         from src.dust3r.utils.geometry import geotrf
         from src.dust3r.utils import SMPL_Layer, vis_heatmap, render_meshes
@@ -321,7 +322,8 @@ class ChunkProcessor:
         self._attach_pretrained_volume = attach_pretrained_volume
         self._pose_encoding_to_camera = pose_encoding_to_camera
         self._estimate_focal_knowing_depth = estimate_focal_knowing_depth
-        self._optimize_smpl_selfpen = optimize_smpl_selfpen
+        self._maybe_optimize_selfpen = maybe_optimize_selfpen
+        self._should_optimize_selfpen_fn = should_optimize_selfpen
         self._geotrf = geotrf
         self._SMPL_Layer = SMPL_Layer
         self._vis_heatmap = vis_heatmap
@@ -415,38 +417,6 @@ class ChunkProcessor:
             self.smpl_layer.to(self.vol_device)
         else:
             self.vol_device = "cpu"
-
-    def _should_optimize_selfpen(self):
-        if not self.opt_selfpen or self.selfpen_steps <= 0:
-            return False
-        return self.selfpen_scope == "all" or not self.selfpen_first_frame_done
-
-    def _optimize_selfpen(self, pose, shape, expression, f_id_global):
-        if (
-            not self._should_optimize_selfpen()
-            or pose.shape[0] == 0
-        ):
-            return pose
-
-        if self.selfpen_scope == "begin":
-            self.selfpen_first_frame_done = True
-        opt_pose, stats = self._optimize_smpl_selfpen(
-            self.smpl_layer.bm_x,
-            pose,
-            shape,
-            expression,
-            steps=self.selfpen_steps,
-            lr=self.selfpen_lr,
-            pose_anchor_weight=self.selfpen_pose_anchor_weight,
-        )
-        print(
-            f"[VolumetricSMPL:selfpen] Frame {f_id_global:06d}: "
-            f"{stats['initial_loss']:.6f} -> {stats['final_loss']:.6f}, "
-            f"pose_mse={stats['final_pose_mse']:.6e}, "
-            f"max_delta={stats['max_abs_pose_delta']:.6f} "
-            f"in {stats['steps']} steps on {stats['device']}"
-        )
-        return opt_pose
 
     def process_chunk(self, chunk_pred, chunk_views):
         """chunk_pred: list of res_cpu dicts (one per frame).
@@ -595,7 +565,12 @@ class ChunkProcessor:
 
             if n_humans_i > 0:
                 initial_vert_world = None
-                should_optimize_selfpen = self._should_optimize_selfpen()
+                should_optimize_selfpen = self._should_optimize_selfpen_fn(
+                    self.opt_selfpen,
+                    self.selfpen_scope,
+                    self.selfpen_first_frame_done,
+                    self.selfpen_steps,
+                )
                 if self.compare_selfpen and should_optimize_selfpen:
                     _t = time.time()
                     with torch.no_grad():
@@ -614,11 +589,20 @@ class ChunkProcessor:
                     )[0]
 
                 if should_optimize_selfpen:
-                    smpl_rotvec_dev[f_id_local] = self._optimize_selfpen(
-                        smpl_rotvec_dev[f_id_local],
-                        smpl_shape_dev[f_id_local],
-                        smpl_expression_dev[f_id_local],
-                        f_id_global,
+                    smpl_rotvec_dev[f_id_local], self.selfpen_first_frame_done = (
+                        self._maybe_optimize_selfpen(
+                            self.smpl_layer.bm_x,
+                            smpl_rotvec_dev[f_id_local],
+                            smpl_shape_dev[f_id_local],
+                            smpl_expression_dev[f_id_local],
+                            enabled=self.opt_selfpen,
+                            scope=self.selfpen_scope,
+                            first_frame_done=self.selfpen_first_frame_done,
+                            steps=self.selfpen_steps,
+                            lr=self.selfpen_lr,
+                            pose_anchor_weight=self.selfpen_pose_anchor_weight,
+                            frame_idx=f_id_global,
+                        )
                     )
                     smpl_rotvec[f_id_local] = smpl_rotvec_dev[f_id_local].cpu()
                 _t = time.time()

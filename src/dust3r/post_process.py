@@ -149,6 +149,58 @@ def optimize_smpl_selfpen(
     }
 
 
+def should_optimize_selfpen(enabled, scope, first_frame_done, steps):
+    """Pure predicate: should we run VolumetricSMPL self-penetration opt this frame?"""
+    if not enabled or steps <= 0:
+        return False
+    return scope == "all" or not first_frame_done
+
+
+def maybe_optimize_selfpen(
+    smplx_layer,
+    pose,
+    shape,
+    expression,
+    *,
+    enabled,
+    scope,
+    first_frame_done,
+    steps=10,
+    lr=1e-3,
+    pose_anchor_weight=1.0,
+    optimize_device="cpu",
+    frame_idx=0,
+    log=True,
+):
+    """Conditionally apply optimize_smpl_selfpen for one frame.
+
+    Returns (possibly_optimized_pose, updated_first_frame_done). Pose is
+    returned unchanged (and first_frame_done untouched) when the predicate
+    decides to skip.
+    """
+    if (
+        not should_optimize_selfpen(enabled, scope, first_frame_done, steps)
+        or pose.shape[0] == 0
+    ):
+        return pose, first_frame_done
+    new_first_frame_done = first_frame_done or scope == "begin"
+    opt_pose, stats = optimize_smpl_selfpen(
+        smplx_layer, pose, shape, expression,
+        steps=steps, lr=lr,
+        pose_anchor_weight=pose_anchor_weight,
+        optimize_device=optimize_device,
+    )
+    if log:
+        print(
+            f"[VolumetricSMPL:selfpen] Frame {frame_idx:06d}: "
+            f"{stats['initial_loss']:.6f} -> {stats['final_loss']:.6f}, "
+            f"pose_mse={stats['final_pose_mse']:.6e}, "
+            f"max_delta={stats['max_abs_pose_delta']:.6f} "
+            f"in {stats['steps']} steps on {stats['device']}"
+        )
+    return opt_pose, new_first_frame_done
+
+
 def estimate_focal_knowing_depth(
     pts3d, pp, focal_mode="median", min_focal=0.0, max_focal=np.inf
 ):

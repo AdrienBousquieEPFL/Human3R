@@ -281,6 +281,8 @@ _METRIC_NAMES = [
     "wa2_mpjpe", "waa_mpjpe", "rte", "rte_scaled", "jitter", "fs",
     "sp_n_collisions", "sp_frac_buffer_filled",
     "sp_n_faces_colliding", "sp_frac_faces_colliding",
+    "ip_n_collisions", "ip_frac_buffer_filled",
+    "ip_n_faces_colliding", "ip_frac_faces_colliding",
     "precision", "recall", "f1_score",
 ]
 
@@ -301,6 +303,7 @@ def extract_metrics(file_path):
         f"W-MPJPE: {num}, WA-MPJPE: {num}, RTE: {num}, Scaled-RTE: {num}, "
         f"Jitter: {num}, Foot-Sliding: {num}, "
         f"SP-NColl: {num}, SP-BufPct: {num}, SP-NFaces: {num}, SP-FacesPct: {num}, "
+        f"IP-NColl: {num}, IP-BufPct: {num}, IP-NFaces: {num}, IP-FacesPct: {num}, "
         f"Precision: {num}, Recall: {num}, F1-Score: {num}"
     )
     matches = re.findall(pattern, content)
@@ -455,6 +458,10 @@ def write_log(log_path, dataset, seq, counter, metrics):
             f"SP-BufPct: {_fmt_per_human_pct(metrics, 'sp_frac_buffer_filled')}, "
             f"SP-NFaces: {_fmt_per_human(metrics, 'sp_n_faces_colliding')}, "
             f"SP-FacesPct: {_fmt_per_human_pct(metrics, 'sp_frac_faces_colliding')}, "
+            f"IP-NColl: {_fmt_per_human(metrics, 'ip_n_collisions')}, "
+            f"IP-BufPct: {_fmt_per_human_pct(metrics, 'ip_frac_buffer_filled')}, "
+            f"IP-NFaces: {_fmt_per_human(metrics, 'ip_n_faces_colliding')}, "
+            f"IP-FacesPct: {_fmt_per_human_pct(metrics, 'ip_frac_faces_colliding')}, "
             f"Precision: {_fmt(metrics.get('precision'))}, "
             f"Recall: {_fmt(metrics.get('recall'))}, "
             f"F1-Score: {_fmt(metrics.get('f1_score'))}\n"
@@ -501,6 +508,12 @@ def get_summary_log(summary):
         f"  Buffer-Used (%):  {fmt('sp_frac_buffer_filled')}\n"
         f"  N-Faces-Coll:     {fmt('sp_n_faces_colliding')}\n"
         f"  Faces-Coll (%):   {fmt('sp_frac_faces_colliding')}\n"
+        f"\n"
+        f"Human-Human Penetration Metrics (per pair):\n"
+        f"  N-Collisions:     {fmt('ip_n_collisions')}\n"
+        f"  Buffer-Used (%):  {fmt('ip_frac_buffer_filled')}\n"
+        f"  N-Faces-Coll:     {fmt('ip_n_faces_colliding')}\n"
+        f"  Faces-Coll (%):   {fmt('ip_frac_faces_colliding')}\n"
         f"\n"
         f"Detection Metrics (%):\n"
         f"  Precision:   {fmt('precision')}\n"
@@ -692,12 +705,16 @@ def compute_jitter(joints, fps=30):
 
     return pred_jitter.cpu().numpy() / 10.0
 
-def compute_self_penetration(verts, faces):
+def compute_self_penetration(verts, faces, return_face_indices=False):
     """Detect self-intersecting triangles for each human's SMPL mesh.
 
     Args:
         verts: (N, V, 3) tensor — vertex positions for N humans
         faces: (F, 3) int tensor — triangle indices into verts (SMPL topology)
+        return_face_indices: when True, also return a list of length N where
+            each entry is a set of face indices involved in any self-pen
+            pair for that human. Used by compute_hh_inter_penetration to
+            exclude already-self-penetrating faces from the inter-pen tally.
 
     Returns:
         dict with four (N,) float numpy arrays:
@@ -706,6 +723,7 @@ def compute_self_penetration(verts, faces):
             sp_n_faces_colliding:    number of distinct faces involved in a collision
             sp_frac_faces_colliding:  fraction of total SMPL faces involved
         For N == 0, returns arrays of length 0.
+        When return_face_indices is True, returns (dict, list[set[int]]).
     """
     empty = {
         "sp_n_collisions": np.zeros((0,), dtype=np.float32),
@@ -714,6 +732,8 @@ def compute_self_penetration(verts, faces):
         "sp_frac_faces_colliding": np.zeros((0,), dtype=np.float32),
     }
     if verts.shape[0] == 0:
+        if return_face_indices:
+            return empty, []
         return empty
 
     from mesh_intersection.bvh_search_tree import BVH
@@ -729,17 +749,115 @@ def compute_self_penetration(verts, faces):
 
     n_total_faces = faces.shape[0]
     n_unique_faces_per_human = torch.zeros_like(n_collisions_per_human)
+    self_pen_faces_per_human = [] if return_face_indices else None
     for h in range(collisions.shape[0]):
         pairs = collisions[h][valid[h]]
-        n_unique_faces_per_human[h] = torch.unique(pairs.flatten()).numel()
+        flat = pairs.flatten()
+        n_unique_faces_per_human[h] = torch.unique(flat).numel()
+        if return_face_indices:
+            self_pen_faces_per_human.append(
+                set(flat.cpu().tolist()) if flat.numel() > 0 else set()
+            )
     pct_faces_colliding_per_human = n_unique_faces_per_human / n_total_faces
 
-    return {
+    result = {
         "sp_n_collisions": n_collisions_per_human.detach().cpu().numpy(),
         "sp_frac_buffer_filled": pct_buffer_filled_per_human.detach().cpu().numpy(),
         "sp_n_faces_colliding": n_unique_faces_per_human.detach().cpu().numpy(),
         "sp_frac_faces_colliding": pct_faces_colliding_per_human.detach().cpu().numpy(),
     }
+    if return_face_indices:
+        return result, self_pen_faces_per_human
+    return result
+
+
+def compute_hh_inter_penetration(verts, faces, self_pen_faces_per_human,
+                                 max_collisions=8):
+    """Per-pair human-human inter-penetration via batched BVH.
+
+    For each (i, j) human pair (P = C(N, 2) pairs total), builds a
+    combined triangle batch of shape (P, 2F, 3, 3) where within each
+    batch slot indices [0, F) belong to human i and [F, 2F) to human j.
+    Runs BVH once, keeps only cross-region collisions, and excludes any
+    pair where the face is already self-penetrating in its human (the
+    face-index sets from compute_self_penetration with
+    return_face_indices=True).
+
+    Args:
+        verts: (N, V, 3) — vertex positions for N humans
+        faces: (F, 3)   — SMPL triangle indices
+        self_pen_faces_per_human: list of length N, each a set of face
+            indices involved in self-pen for that human
+        max_collisions: BVH buffer size
+
+    Returns:
+        dict with four (P,) float32 numpy arrays:
+            ip_n_collisions, ip_frac_buffer_filled,
+            ip_n_faces_colliding, ip_frac_faces_colliding
+        For N < 2, returns length-0 arrays.
+    """
+    from itertools import combinations
+    from mesh_intersection.bvh_search_tree import BVH
+
+    keys = ("ip_n_collisions", "ip_frac_buffer_filled",
+            "ip_n_faces_colliding", "ip_frac_faces_colliding")
+    N = verts.shape[0]
+    if N < 2:
+        return {k: np.zeros((0,), dtype=np.float32) for k in keys}
+
+    F = faces.shape[0]
+    pairs = list(combinations(range(N), 2))
+    P = len(pairs)
+
+    tri_per_human = verts[:, faces]                       # (N, F, 3, 3)
+    idx_i = torch.tensor([p[0] for p in pairs], dtype=torch.long)
+    idx_j = torch.tensor([p[1] for p in pairs], dtype=torch.long)
+    pair_tri = torch.cat(
+        [tri_per_human[idx_i], tri_per_human[idx_j]], dim=1,
+    ).contiguous().cuda()                                 # (P, 2F, 3, 3)
+
+    bvh_model = BVH(max_collisions=max_collisions)
+    collisions = bvh_model(pair_tri)                      # (P, buf, 2)
+    buf_size = collisions.shape[1]
+
+    out = {k: np.zeros((P,), dtype=np.float32) for k in keys}
+    for p_idx, (i, j) in enumerate(pairs):
+        c = collisions[p_idx]                             # (buf, 2)
+        valid = c[:, 0] >= 0
+        c = c[valid].long()
+        if c.numel() == 0:
+            continue
+        a, b = c[:, 0], c[:, 1]
+        is_cross = ((a < F) & (b >= F)) | ((a >= F) & (b < F))
+        c = c[is_cross]
+        if c.numel() == 0:
+            continue
+        a, b = c[:, 0], c[:, 1]
+        a_is_i = (a < F)
+        face_i = torch.where(a_is_i, a, b).cpu().numpy()
+        face_j = (torch.where(a_is_i, b, a) - F).cpu().numpy()
+
+        spi, spj = self_pen_faces_per_human[i], self_pen_faces_per_human[j]
+        if spi or spj:
+            keep = np.array(
+                [(int(fi) not in spi) and (int(fj) not in spj)
+                 for fi, fj in zip(face_i, face_j)],
+                dtype=bool,
+            )
+            face_i = face_i[keep]
+            face_j = face_j[keep]
+
+        n = int(face_i.size)
+        out["ip_n_collisions"][p_idx]       = float(n)
+        out["ip_frac_buffer_filled"][p_idx] = n / buf_size
+        n_distinct = (
+            np.unique(np.concatenate([face_i, face_j + F])).size
+            if n > 0 else 0
+        )
+        out["ip_n_faces_colliding"][p_idx]    = float(n_distinct)
+        out["ip_frac_faces_colliding"][p_idx] = n_distinct / (2.0 * F)
+    return out
+
 
 def compute_foot_sliding(target_verts, pred_verts, thr=1e-2):
     """compute foot sliding error
