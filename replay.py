@@ -8,9 +8,23 @@ Run demo.py with --save_scene first to produce scene.pkl. Then:
 """
 
 import argparse
+import gzip
 import os
 import pickle
 import sys
+
+
+def _open_pickle(path):
+    """Open a pickle file, transparently handling gzip-compressed inputs.
+
+    Sniffs the first two bytes for the gzip magic (\\x1f\\x8b) so both
+    legacy plain .pkl files and new .pkl.gz bundles work without flags.
+    """
+    with open(path, "rb") as f:
+        magic = f.read(2)
+    if magic == b"\x1f\x8b":
+        return gzip.open(path, "rb")
+    return open(path, "rb")
 
 
 REPO_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -52,7 +66,7 @@ def main():
     args = parse_args()
 
     print(f"Loading scene bundle from {args.scene}...")
-    with open(args.scene, "rb") as f:
+    with _open_pickle(args.scene) as f:
         s = pickle.load(f)
 
     edge_colors = [None] * len(s["pts3ds"])

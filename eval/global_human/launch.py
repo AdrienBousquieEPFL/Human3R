@@ -55,9 +55,10 @@ def get_args_parser():
     parser.add_argument("--save", action="store_true", default=False)
     parser.add_argument(
         "--save_replay", action="store_true", default=False,
-        help="Per sample, write a replay.pkl bundle (pts3ds/colors/conf/msks/verts/"
-             "cam_dict/smpl_*) matching demo.py --save_scene so replay.py can "
-             "open the eval'd sequence in SceneHumanViewer.",
+        help="Per sample, write a gzip-compressed replay.pkl.gz bundle "
+             "(pts3ds/colors/conf/msks/verts/cam_dict/smpl_*) matching demo.py "
+             "--save_scene so replay.py can open the eval'd sequence in "
+             "SceneHumanViewer. replay.py transparently handles .pkl.gz.",
     )
     parser.add_argument("--is_naive", action="store_true", default=False)
     parser.add_argument("--use_ttt3r", action="store_true", default=False)
@@ -886,7 +887,7 @@ class EvalChunkProcessor:
         self.frame_counter += B
 
     def finalize_replay(self, smpl_faces, size):
-        """Assemble the scene_bundle pickled to {sample_dir}/replay.pkl.
+        """Assemble the scene_bundle pickled (gzipped) to {sample_dir}/replay.pkl.gz.
 
         Mirrors demo.py:685-695 — concatenates the per-chunk camera arrays
         into the single cam_dict the viewer expects, and returns the dict
@@ -1087,12 +1088,14 @@ def eval_smpl_error(args, model, smpl_model, smpl_layer, save_dir=None):
                 )
 
                 if args.save_replay:
+                    import gzip
                     import pickle
                     bundle = processor.finalize_replay(
                         smpl_faces=smpl_model.smpl_faces['smpl'],
                         size=args.size,
                     )
-                    with open(os.path.join(sample_dir, "replay.pkl"), "wb") as f:
+                    replay_path = os.path.join(sample_dir, "replay.pkl.gz")
+                    with gzip.open(replay_path, "wb", compresslevel=6) as f:
                         pickle.dump(bundle, f, protocol=pickle.HIGHEST_PROTOCOL)
                     del bundle
 
