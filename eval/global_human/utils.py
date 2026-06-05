@@ -480,6 +480,11 @@ def get_summary_log(summary):
         v = metrics.get(name)
         return f"{v:6.1f}" if v is not None else f"{_NA:>6}"
 
+    def fmt_pct(name):
+        """Format a fraction (0..1) as a percentage with 3 decimals."""
+        v = metrics.get(name)
+        return f"{v * 100:6.3f}" if v is not None else f"{_NA:>6}"
+
     return (
         f"EVALUATION SUMMARY\n"
         f"{'='*7}EVALUATION SUMMARY{'='*7}\n"
@@ -514,6 +519,10 @@ def get_summary_log(summary):
         f"  Buffer-Used (%):  {fmt('ip_frac_buffer_filled')}\n"
         f"  N-Faces-Coll:     {fmt('ip_n_faces_colliding')}\n"
         f"  Faces-Coll (%):   {fmt('ip_frac_faces_colliding')}\n"
+        f"\n"
+        f"Human-Human SDF Penetration (per frame, VolumetricSMPL):\n"
+        f"  Total Depth (mm):     {fmt('hh_sdf_total_depth_mm')}\n"
+        f"  Intersection Ratio %: {fmt_pct('hh_sdf_intersection_ratio')}\n"
         f"\n"
         f"Detection Metrics (%):\n"
         f"  Precision:   {fmt('precision')}\n"
@@ -857,6 +866,90 @@ def compute_hh_inter_penetration(verts, faces, self_pen_faces_per_human,
         out["ip_n_faces_colliding"][p_idx]    = float(n_distinct)
         out["ip_frac_faces_colliding"][p_idx] = n_distinct / (2.0 * F)
     return out
+
+
+def compute_hh_sdf_penetration(bm_x, pose, shape, transl, expression=None):
+    """Pairwise VolumetricSMPL-SDF human-human penetration metrics.
+
+    For each in-frame ordered pair (i, j) with i != j, queries body j's
+    vertices against body i's learned signed-distance field. Complements
+    the BVH polygon-mesh metric (compute_hh_inter_penetration) — the SDF
+    formulation reports continuous penetration depth instead of discrete
+    face-pair intersection counts.
+
+    Args:
+        bm_x: smplx body model with VolumetricSMPL attached (.volume).
+        pose: [n, 53, 3] axis-angle.
+        shape: [n, num_betas].
+        transl: [n, 3] world translation.
+        expression: [n, 10] or None.
+
+    Returns:
+        {
+            'hh_sdf_total_depth_mm': sum of ReLU(-sdf) over all pair
+                vertex queries, converted from metres to millimetres.
+            'hh_sdf_intersection_ratio': fraction of pair vertex queries
+                with sdf < 0 (i.e. vertex of body j inside body i).
+        }
+        Both values are None when n < 2 (no pairs).
+    """
+    import torch
+    from types import SimpleNamespace
+
+    n = pose.shape[0]
+    if n < 2:
+        return {
+            "hh_sdf_total_depth_mm": None,
+            "hh_sdf_intersection_ratio": None,
+        }
+
+    # bm_x forward expects per-joint blocks; mirror SMPL_Layer.forward.
+    kwargs = dict(
+        betas=shape,
+        global_orient=pose[:, 0],
+        body_pose=pose[:, 1:22].flatten(1),
+        left_hand_pose=pose[:, 22:37].flatten(1),
+        right_hand_pose=pose[:, 37:52].flatten(1),
+        jaw_pose=pose[:, 52:53].flatten(1),
+        leye_pose=bm_x.leye_pose.repeat(n, 1),
+        reye_pose=bm_x.reye_pose.repeat(n, 1),
+        return_full_pose=True,
+    )
+    kwargs["expression"] = (
+        expression.flatten(1) if expression is not None
+        else bm_x.expression.repeat(n, 1)
+    )
+
+    with torch.no_grad():
+        out = bm_x(**kwargs)
+        # Apply world translation (volume.query is translation-equivariant
+        # but we need verts in the same frame so cross-body queries make sense).
+        verts = out.vertices + transl.unsqueeze(1)
+        joints = out.joints + transl.unsqueeze(1)
+        full_pose = out.full_pose
+
+        bm_x.volume.detach_cache()
+        total_depth_mm = 0.0
+        n_inside = 0
+        n_total = 0
+        for i in range(n):
+            for j in range(n):
+                if i == j:
+                    continue
+                state = SimpleNamespace(
+                    full_pose=full_pose[i:i + 1].reshape(1, -1),
+                    vertices=verts[i:i + 1],
+                    joints=joints[i:i + 1],
+                )
+                sdf = bm_x.volume.query(verts[j:j + 1], state)  # [1, V]
+                total_depth_mm += torch.relu(-sdf).sum().item() * 1000.0
+                n_inside += int((sdf < 0).sum().item())
+                n_total += int(sdf.numel())
+
+    return {
+        "hh_sdf_total_depth_mm": total_depth_mm,
+        "hh_sdf_intersection_ratio": n_inside / max(n_total, 1),
+    }
 
 
 def compute_foot_sliding(target_verts, pred_verts, thr=1e-2):

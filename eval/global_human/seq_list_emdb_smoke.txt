@@ -1,0 +1,4 @@
+# EMDB smoke list — one short indoor walk to validate the n=1 + GT path
+# (MPJPE/PA-MPJPE populate, vs the GoodMornin1 video which has no GT).
+# Combined with eval_compare_job.sh MAX_FRAMES=30 this takes ~5 min/condition.
+emdb:P2/19_indoor_walk_off_mvs

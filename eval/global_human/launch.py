@@ -84,30 +84,40 @@ def get_args_parser():
              "Required when --eval_dataset is 'custom'.",
     )
     parser.add_argument(
-        "--opt_selfpen", action=argparse.BooleanOptionalAction, default=False,
-        help="Run VolumetricSMPL post-process optimization on SMPL-X poses to "
-             "reduce self-penetration before metric computation.",
+        "--optimize", action=argparse.BooleanOptionalAction, default=False,
+        help="Run joint post-optimization on SMPL-X parameters before metric "
+             "computation. Both human-human and self-penetration terms run "
+             "in a single Adam loop; set --opt_hh_weight 0 or "
+             "--opt_selfpen_weight 0 to disable either term independently. "
+             "Single-person datasets (EMDB) get a free hh=0 since there are "
+             "no pairs; multi-person datasets (3DPW) use both by default.",
     )
     parser.add_argument(
-        "--selfpen_steps", type=int, default=10,
-        help="Adam steps for VolumetricSMPL self-penetration optimization.",
+        "--eval_hh_sdf", action=argparse.BooleanOptionalAction, default=True,
+        help="Compute the VolumetricSMPL-SDF-based human-human intersection "
+             "metric (hh_sdf_total_depth_mm, hh_sdf_intersection_ratio) "
+             "alongside the BVH polygon-mesh version. On by default since "
+             "the volume is attached for the optimizer anyway; pass "
+             "--no-eval_hh_sdf to skip when no GPU memory headroom.",
     )
-    parser.add_argument(
-        "--selfpen_lr", type=float, default=1e-3,
-        help="Learning rate for VolumetricSMPL self-penetration optimization.",
-    )
-    parser.add_argument(
-        "--selfpen_pose_anchor_weight", type=float, default=1.0,
-        help="Weight for the MSE penalty that keeps optimized poses near "
-             "the Human3R-predicted poses.",
-    )
-    parser.add_argument(
-        "--selfpen_scope", choices=("begin", "all"), default="all",
-        help="Optimize only the first valid SMPL frame ('begin') or every frame ('all').",
-    )
+    parser.add_argument("--opt_max_iters", type=int, default=100)
+    parser.add_argument("--opt_lr", type=float, default=5e-3)
+    parser.add_argument("--opt_hh_weight", type=float, default=1e3,
+                        help="Weight on human-human penetration. 0 disables.")
+    parser.add_argument("--opt_selfpen_weight", type=float, default=1e3,
+                        help="Weight on per-body self-penetration. 0 disables.")
+    parser.add_argument("--opt_pose_prior_weight", type=float, default=1e2,
+                        help="Weight on the 6D rotation prior keeping poses "
+                             "near Human3R's prediction.")
+    parser.add_argument("--opt_transl_prior_weight", type=float, default=1.0,
+                        help="Weight on the L2 transl drift from Human3R's "
+                             "prediction.")
+    parser.add_argument("--opt_converge_below", type=float, default=1e-6,
+                        help="Stop a frame's Adam loop once (hh + selfpen) "
+                             "drops below this.")
     parser.add_argument(
         "--vsmpl_device", type=str, default=None,
-        help="Device for VolumetricSMPL optimization. Defaults to --device.",
+        help="Device for VolumetricSMPL metric / post-optimization. Defaults to --device.",
     )
     return parser
 
@@ -562,17 +572,15 @@ class EvalChunkProcessor:
     ):
         from dust3r.utils.streaming import streaming_pose_recovery
         from dust3r.utils.camera import pose_encoding_to_camera
-        from dust3r.post_process import (
-            estimate_focal_knowing_depth,
-            maybe_optimize_selfpen,
-        )
+        from dust3r.post_process import estimate_focal_knowing_depth
         from dust3r.utils.image import unpad_image
         from dust3r.utils.geometry import perspective_projection, geotrf
+        from post_optimization import optimize_frame_inplace
 
         self._streaming_pose_recovery = streaming_pose_recovery
         self._pose_encoding_to_camera = pose_encoding_to_camera
         self._estimate_focal_knowing_depth = estimate_focal_knowing_depth
-        self._maybe_optimize_selfpen = maybe_optimize_selfpen
+        self._optimize_frame_inplace = optimize_frame_inplace
         self._unpad_image = unpad_image
         self._perspective_projection = perspective_projection
         self._geotrf = geotrf
@@ -599,16 +607,17 @@ class EvalChunkProcessor:
         self.any_reset_seen = False
         self.prev_chunk_last_reset = False
         self.frame_counter = 0
-        self.selfpen_first_frame_done = False
 
-        # VolumetricSMPL self-penetration post-optimization config.
-        self.opt_selfpen = getattr(args, "opt_selfpen", False)
-        self.selfpen_steps = getattr(args, "selfpen_steps", 10)
-        self.selfpen_lr = getattr(args, "selfpen_lr", 1e-3)
-        self.selfpen_pose_anchor_weight = getattr(
-            args, "selfpen_pose_anchor_weight", 1.0,
-        )
-        self.selfpen_scope = getattr(args, "selfpen_scope", "all")
+        # Joint post-optimization config.
+        self.optimize = getattr(args, "optimize", False)
+        self.eval_hh_sdf = getattr(args, "eval_hh_sdf", True)
+        self.opt_max_iters = getattr(args, "opt_max_iters", 100)
+        self.opt_lr = getattr(args, "opt_lr", 5e-3)
+        self.opt_hh_weight = getattr(args, "opt_hh_weight", 1e3)
+        self.opt_selfpen_weight = getattr(args, "opt_selfpen_weight", 1e3)
+        self.opt_pose_prior_weight = getattr(args, "opt_pose_prior_weight", 1e2)
+        self.opt_transl_prior_weight = getattr(args, "opt_transl_prior_weight", 1.0)
+        self.opt_converge_below = getattr(args, "opt_converge_below", 1e-6)
         self.vsmpl_device = args.vsmpl_device
 
         # Accumulators across chunks.
@@ -771,24 +780,36 @@ class EvalChunkProcessor:
 
             sp_dict = None
             ip_dict = None
+            ip_sdf_dict = None
             if n_humans_i > 0:
-                pred['rotvec'][f_id_local], self.selfpen_first_frame_done = (
-                    self._maybe_optimize_selfpen(
-                        self.smpl_layer.bm_x,
+                if self.optimize:
+                    # Single joint post-optimization pass. The hh term
+                    # naturally evaluates to 0 on single-person frames (no
+                    # pairs), so this call is safe for both EMDB (n=1) and
+                    # 3DPW (n>=2). Mutates pred['rotvec'] and pred['transl']
+                    # in place so downstream metrics see the optimized values.
+                    rv_opt, transl_opt = self._optimize_frame_inplace(
+                        self.smpl_layer,
                         pred['rotvec'][f_id_local],
                         pred['shape'][f_id_local],
-                        pred['expression'][f_id_local],
-                        enabled=self.opt_selfpen,
-                        scope=self.selfpen_scope,
-                        first_frame_done=self.selfpen_first_frame_done,
-                        steps=self.selfpen_steps,
-                        lr=self.selfpen_lr,
-                        pose_anchor_weight=self.selfpen_pose_anchor_weight,
-                        optimize_device=self.vsmpl_device,
-                        frame_idx=f_id_global,
+                        pred['transl'][f_id_local],
+                        expression=pred['expression'][f_id_local],
+                        device=torch.device(self.vsmpl_device),
+                        max_iters=self.opt_max_iters,
+                        lr=self.opt_lr,
+                        hh_weight=self.opt_hh_weight,
+                        selfpen_weight=self.opt_selfpen_weight,
+                        pose_prior_weight=self.opt_pose_prior_weight,
+                        transl_prior_weight=self.opt_transl_prior_weight,
+                        converge_below=self.opt_converge_below,
                         log=False,
                     )
-                )
+                    pred['rotvec'][f_id_local] = rv_opt.to(
+                        pred['rotvec'][f_id_local].device
+                    )
+                    pred['transl'][f_id_local] = transl_opt.to(
+                        pred['transl'][f_id_local].device
+                    )
                 pred_v3d_c = get_pred_smpl(
                     pred, gt, f_id_local, self.args.is_naive,
                     self.smpl_layer, self.mhmr_img_res, K_to_proj,
@@ -807,6 +828,20 @@ class EvalChunkProcessor:
                     )
                     for k, v in ip_dict.items():
                         self.metrics[k].append(v)
+
+                    # SDF-based hh metric (complement to the BVH polygon test).
+                    # Runs on SMPL-X params directly -- VolumetricSMPL is keyed
+                    # on SMPL-X joints/full_pose, not the SMPL-mapped verts.
+                    if self.eval_hh_sdf:
+                        ip_sdf_dict = compute_hh_sdf_penetration(
+                            self.smpl_layer.bm_x,
+                            pred['rotvec'][f_id_local],
+                            pred['shape'][f_id_local],
+                            pred['transl'][f_id_local],
+                            expression=pred['expression'][f_id_local],
+                        )
+                        for k, v in ip_sdf_dict.items():
+                            self.metrics[k].append(v)
                 pred_j3d_c = self.smpl_model.j_regressor @ pred_v3d_c
                 pr_j2d = self._perspective_projection(
                     pred_j3d_c, K_to_proj[f_id_local].expand(n_humans_i, -1, -1),
@@ -1280,8 +1315,8 @@ if __name__ == "__main__":
     from dust3r.utils.camera import pose_encoding_to_camera
     from dust3r.utils.geometry import to_euclidean_dist
     from dust3r.smpl_model import SMPLModel
-    from dust3r.utils import SMPL_Layer
     from dust3r.utils.image import unpad_image
+    from post_optimization import build_smpl_layer
 
     args.no_crop = False
 
@@ -1420,24 +1455,17 @@ if __name__ == "__main__":
             'use_fake_K': args.use_fake_K
         }
     )
-    # SMPL layer for pred
-    smpl_layer = SMPL_Layer(type='smplx',
-                            gender='neutral',
-                            num_betas=10,
-                            kid=False,
-                            person_center='head')
-
     # Resolve VSMPL device once so the processor and the attach call agree.
     args.vsmpl_device = args.vsmpl_device or args.device
 
-    # VolumetricSMPL is only needed for the Adam self-pen optimization loop.
-    if args.opt_selfpen:
-        from dust3r.post_process import attach_pretrained_volume
-        attach_pretrained_volume(smpl_layer.bm_x, args.vsmpl_device)
+    # SMPL layer for pred. VolumetricSMPL is needed when:
+    #   - --optimize     -> the joint hh + selfpen optimizer needs volume.query
+    #   - --eval_hh_sdf  -> the SDF-based human-human metric needs volume.query
     # The eval pipeline's SMPL forward (get_pred_smpl) consumes CPU tensors,
-    # so keep the layer on CPU. optimize_smpl_selfpen temporarily moves the
-    # whole layer (body + volume) to vsmpl_device for the Adam loop and
-    # restores it to CPU before returning.
-    smpl_layer.to("cpu")
+    # so build on CPU; optimize_frame_inplace temporarily moves the whole
+    # layer (body + volume) to vsmpl_device for the Adam loop and restores
+    # it to CPU before returning.
+    needs_vol = args.optimize or args.eval_hh_sdf
+    smpl_layer = build_smpl_layer(num_betas=10, device="cpu", attach_vol=needs_vol)
 
     eval_smpl_error(args, model, smpl_model, smpl_layer, save_dir=args.output_dir)
