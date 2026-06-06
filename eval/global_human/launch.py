@@ -84,6 +84,12 @@ def get_args_parser():
              "Required when --eval_dataset is 'custom'.",
     )
     parser.add_argument(
+        "--skip_existing", action="store_true", default=False,
+        help="Skip any sequence whose <tag>__<seq>/summary.txt already exists "
+             "in --output_dir, before running inference. Lets a re-submitted "
+             "run resume a partially-completed eval (e.g. after an OOM).",
+    )
+    parser.add_argument(
         "--optimize", action=argparse.BooleanOptionalAction, default=False,
         help="Run joint post-optimization on SMPL-X parameters before metric "
              "computation. Both human-human and self-penetration terms run "
@@ -231,6 +237,7 @@ _SUMMARY_KEYS = [
     "ip_n_collisions", "ip_frac_buffer_filled",
     "ip_n_faces_colliding", "ip_frac_faces_colliding",
     "precision", "recall", "f1_score",
+    "hh_sdf_total_depth_mm", "hh_sdf_intersection_ratio",
 ]
 
 
@@ -509,47 +516,102 @@ def write_run_summary(run_dir):
 
 def _parse_sample_summary(path):
     """Read a per-sample summary.txt and pull back the values we need to
-    populate metrics_per_video.csv. Robust to missing/N/A entries."""
+    populate metrics_per_video.csv. Robust to missing/N/A entries.
+
+    Section-aware: the Self-Penetration and Human-Human Penetration blocks
+    reuse the same labels ("N-Collisions", "Buffer-Used (%)", ...). A flat
+    label map would let the later (Human-Human) block overwrite the Self-Pen
+    values and would never populate ip_* at all, so we track the current
+    section header and resolve the shared labels per section.
+    """
     info = {"tag": "", "n_frames": 0, "total_humans": 0, "values": {}}
-    label_to_key = {
+
+    # Labels that are unique across the whole summary -> key.
+    flat_labels = {
         "PVE": "ca_pve", "PA-PVE": "pa_pve", "Metric-PVE": "me_pve",
         "MPJPE": "ca_mpjpe", "PA-MPJPE": "pa_mpjpe",
         "Metric-MPJPE": "me_mpjpe", "Root-Error": "rt_error",
         "W-MPJPE": "wa2_mpjpe", "WA-MPJPE": "waa_mpjpe",
         "RTE": "rte", "Scaled-RTE": "rte_scaled",
         "Jitter": "jitter", "Foot-Sliding": "fs",
-        "N-Collisions": "sp_n_collisions",
-        "Buffer-Used (%)": "sp_frac_buffer_filled",
-        "N-Faces-Coll": "sp_n_faces_colliding",
-        "Faces-Coll (%)": "sp_frac_faces_colliding",
+        "Total Depth (mm)": "hh_sdf_total_depth_mm",
+        "Intersection Ratio %": "hh_sdf_intersection_ratio",
         "Precision": "precision", "Recall": "recall", "F1-Score": "f1_score",
     }
+    # Labels reused across penetration blocks, resolved by section. Keyed by a
+    # substring uniquely identifying the section header line.
+    section_labels = {
+        "Self-Penetration": {
+            "N-Collisions": "sp_n_collisions",
+            "Buffer-Used (%)": "sp_frac_buffer_filled",
+            "N-Faces-Coll": "sp_n_faces_colliding",
+            "Faces-Coll (%)": "sp_frac_faces_colliding",
+        },
+        "Human-Human Penetration": {
+            "N-Collisions": "ip_n_collisions",
+            "Buffer-Used (%)": "ip_frac_buffer_filled",
+            "N-Faces-Coll": "ip_n_faces_colliding",
+            "Faces-Coll (%)": "ip_frac_faces_colliding",
+        },
+    }
+    # Keys printed via fmt_pct (value*100) in get_summary_log; divide back to a
+    # raw fraction so the run-level re-aggregation + fmt_pct don't double-scale.
+    pct_display_keys = {"hh_sdf_intersection_ratio"}
+
+    def store(key, raw):
+        if raw == "N/A":
+            return
+        try:
+            v = float(raw)
+        except ValueError:
+            return
+        if key in pct_display_keys:
+            v /= 100.0
+        info["values"][key] = v
+
+    section = None
     with open(path, "r") as f:
         for line in f:
             s = line.strip()
+            if not s:
+                continue
             if s.startswith("Tag:"):
                 info["tag"] = s.split(":", 1)[1].strip()
-            elif s.startswith("Frames:"):
+                continue
+            if s.startswith("Frames:"):
                 try:
                     info["n_frames"] = int(s.split(":", 1)[1].strip())
                 except ValueError:
                     pass
-            elif s.startswith("Total Humans:"):
+                continue
+            if s.startswith("Total Humans:"):
                 try:
                     info["total_humans"] = int(s.split(":", 1)[1].strip())
                 except ValueError:
                     pass
-            elif ":" in s:
-                label, rest = s.split(":", 1)
-                label = label.strip()
-                if label in label_to_key:
-                    val = rest.strip()
-                    if val == "N/A":
-                        continue
-                    try:
-                        info["values"][label_to_key[label]] = float(val)
-                    except ValueError:
-                        pass
+                continue
+            # Section header? (e.g. "Self-Penetration Metrics (per human):")
+            new_section = next(
+                (sec for sec in section_labels if s.startswith(sec)), None
+            )
+            if new_section is not None:
+                section = new_section
+                continue
+            if ":" not in s:
+                continue
+            label, rest = s.split(":", 1)
+            label = label.strip()
+            rest = rest.strip()
+            # A header line for any other section (ends with ':' and carries no
+            # value) clears the active penetration section so the unambiguous
+            # flat labels below it aren't mis-attributed.
+            if rest == "":
+                section = None
+                continue
+            if section is not None and label in section_labels[section]:
+                store(section_labels[section][label], rest)
+            elif label in flat_labels:
+                store(flat_labels[label], rest)
     return info
 
 
@@ -1141,6 +1203,23 @@ def eval_smpl_error(args, model, smpl_model, smpl_layer, save_dir=None):
         for seq_idx, seq in enumerate(tqdm(seqs)):
             try:
                 print(f"Evaluating sequence: {seq}")
+
+                # Per-sample output dir (tag__seq). Computed up front so that
+                # --skip_existing can short-circuit a sequence that a prior,
+                # interrupted run already finished -- before any inference.
+                sample_tag = (
+                    _CUSTOM_REGISTRY[seq]["tag"]
+                    if args.eval_dataset == "custom"
+                    else args.eval_dataset
+                )
+                sample_id = _sample_dir_name(seq, sample_tag)
+                sample_dir = os.path.join(save_dir, sample_id)
+                if args.skip_existing and os.path.exists(
+                    os.path.join(sample_dir, "summary.txt")
+                ):
+                    print(f"  skip_existing: {sample_id} already evaluated")
+                    continue
+
                 filelist, sampled_indices = get_file_list(metadata, img_path, seq, seq_to_images)
                 if args.max_frames is not None:
                     filelist = filelist[:args.max_frames]
@@ -1225,14 +1304,9 @@ def eval_smpl_error(args, model, smpl_model, smpl_layer, save_dir=None):
                 os.makedirs(save_dir, exist_ok=True)
                 write_log(error_log_path, args.eval_dataset, seq, counter, metrics)
 
-                # New per-sample CSV + summary artefacts.
-                sample_tag = (
-                    _CUSTOM_REGISTRY[seq]["tag"]
-                    if args.eval_dataset == "custom"
-                    else args.eval_dataset
-                )
-                sample_id = _sample_dir_name(seq, sample_tag)
-                sample_dir = os.path.join(save_dir, sample_id)
+                # New per-sample CSV + summary artefacts. (sample_tag /
+                # sample_id / sample_dir are computed at the top of the loop
+                # so --skip_existing can short-circuit before inference.)
                 os.makedirs(sample_dir, exist_ok=True)
                 write_sample_artefacts(
                     sample_dir=sample_dir,

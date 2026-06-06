@@ -275,6 +275,16 @@ def _fmt_per_human_pct(metrics, key):
         return _NA
     return f"{100.0 * avg_per_human(metrics[key]):.1f}"
 
+
+def _fmt_per_human_prec(metrics, key, nd=6):
+    """Per-human metric at higher precision. Small raw fractions like the SDF
+    intersection ratio (~1e-3) lose all signal at the default .1f, so the
+    error-log keeps them raw with enough decimals to survive the round-trip
+    through extract_metrics -> calculate_averages -> get_summary_log/fmt_pct."""
+    if key not in metrics or not metrics[key]:
+        return _NA
+    return f"{avg_per_human(metrics[key]):.{nd}f}"
+
 _METRIC_NAMES = [
     "ca_pve", "pa_pve", "me_pve",
     "ca_mpjpe", "pa_mpjpe", "me_mpjpe", "rt_error",
@@ -284,6 +294,7 @@ _METRIC_NAMES = [
     "ip_n_collisions", "ip_frac_buffer_filled",
     "ip_n_faces_colliding", "ip_frac_faces_colliding",
     "precision", "recall", "f1_score",
+    "hh_sdf_total_depth_mm", "hh_sdf_intersection_ratio",
 ]
 
 
@@ -304,7 +315,8 @@ def extract_metrics(file_path):
         f"Jitter: {num}, Foot-Sliding: {num}, "
         f"SP-NColl: {num}, SP-BufPct: {num}, SP-NFaces: {num}, SP-FacesPct: {num}, "
         f"IP-NColl: {num}, IP-BufPct: {num}, IP-NFaces: {num}, IP-FacesPct: {num}, "
-        f"Precision: {num}, Recall: {num}, F1-Score: {num}"
+        f"Precision: {num}, Recall: {num}, F1-Score: {num}, "
+        f"HH-SDF-Depth: {num}, HH-SDF-Ratio: {num}"
     )
     matches = re.findall(pattern, content)
 
@@ -464,7 +476,9 @@ def write_log(log_path, dataset, seq, counter, metrics):
             f"IP-FacesPct: {_fmt_per_human_pct(metrics, 'ip_frac_faces_colliding')}, "
             f"Precision: {_fmt(metrics.get('precision'))}, "
             f"Recall: {_fmt(metrics.get('recall'))}, "
-            f"F1-Score: {_fmt(metrics.get('f1_score'))}\n"
+            f"F1-Score: {_fmt(metrics.get('f1_score'))}, "
+            f"HH-SDF-Depth: {_fmt_per_human_prec(metrics, 'hh_sdf_total_depth_mm')}, "
+            f"HH-SDF-Ratio: {_fmt_per_human_prec(metrics, 'hh_sdf_intersection_ratio')}\n"
         )
 
 def get_summary_log(summary):
@@ -484,6 +498,11 @@ def get_summary_log(summary):
         """Format a fraction (0..1) as a percentage with 3 decimals."""
         v = metrics.get(name)
         return f"{v * 100:6.3f}" if v is not None else f"{_NA:>6}"
+
+    def fmt4(name):
+        """4-decimal mm for small mean-based depths (hh_sdf ~0.0X mm)."""
+        v = metrics.get(name)
+        return f"{v:8.4f}" if v is not None else f"{_NA:>8}"
 
     return (
         f"EVALUATION SUMMARY\n"
@@ -521,7 +540,7 @@ def get_summary_log(summary):
         f"  Faces-Coll (%):   {fmt('ip_frac_faces_colliding')}\n"
         f"\n"
         f"Human-Human SDF Penetration (per frame, VolumetricSMPL):\n"
-        f"  Total Depth (mm):     {fmt('hh_sdf_total_depth_mm')}\n"
+        f"  Total Depth (mm):     {fmt4('hh_sdf_total_depth_mm')}\n"
         f"  Intersection Ratio %: {fmt_pct('hh_sdf_intersection_ratio')}\n"
         f"\n"
         f"Detection Metrics (%):\n"
@@ -868,87 +887,127 @@ def compute_hh_inter_penetration(verts, faces, self_pen_faces_per_human,
     return out
 
 
-def compute_hh_sdf_penetration(bm_x, pose, shape, transl, expression=None):
-    """Pairwise VolumetricSMPL-SDF human-human penetration metrics.
+def compute_hh_sdf_penetration(bm_x, rotvec, shape, transl,
+                               expression=None, head_joint_idx=15):
+    """VolumetricSMPL-SDF human-human intersection metrics for one frame.
 
-    For each in-frame ordered pair (i, j) with i != j, queries body j's
-    vertices against body i's learned signed-distance field. Complements
-    the BVH polygon-mesh metric (compute_hh_inter_penetration) — the SDF
-    formulation reports continuous penetration depth instead of discrete
-    face-pair intersection counts.
+    Complement to ``compute_hh_inter_penetration`` (BVH polygon-mesh test):
+    this version queries every vertex of body j against body i's learned SDF
+    volume for each ordered pair (i, j). An AABB-overlap prefilter drops
+    pairs whose bounding boxes are disjoint. Reductions follow the
+    "unique-vert" convention -- a vertex inside two other bodies counts
+    once.
+
+    Requires ``attach_volume(bm_x)`` (or ``attach_pretrained_volume``) to
+    have been called on the smplx model so ``bm_x.volume`` exists.
 
     Args:
-        bm_x: smplx body model with VolumetricSMPL attached (.volume).
-        pose: [n, 53, 3] axis-angle.
-        shape: [n, num_betas].
-        transl: [n, 3] world translation.
-        expression: [n, 10] or None.
+        bm_x:           smplx model with volume attached.
+        rotvec:         (N, 53, 3) Human3R axis-angle rotation vectors.
+        shape:          (N, num_betas) shape parameters.
+        transl:         (N, 3) Human3R head-centered translations.
+        expression:     (N, 10) or None.
+        head_joint_idx: SMPL-X 'head' joint index (15 in smplx.joint_names).
 
     Returns:
-        {
-            'hh_sdf_total_depth_mm': sum of ReLU(-sdf) over all pair
-                vertex queries, converted from metres to millimetres.
-            'hh_sdf_intersection_ratio': fraction of pair vertex queries
-                with sdf < 0 (i.e. vertex of body j inside body i).
-        }
-        Both values are None when n < 2 (no pairs).
+        dict with two (1,) float numpy arrays so they aggregate the same
+        way the BVH metrics do in launch.py:
+            hh_sdf_total_depth_mm  -- mean over (body, vert) of the deepest
+                                      penetration depth into any other body
+                                      (mm); outside verts count as zero.
+            hh_sdf_intersection_ratio
+                                   -- fraction of (body, vert) entries that
+                                      lie inside at least one other body
+                                      (0..1).
+        Returns length-0 arrays when N < 2 or when no pairs survive the
+        AABB prefilter.
     """
-    import torch
     from types import SimpleNamespace
+    keys = ("hh_sdf_total_depth_mm", "hh_sdf_intersection_ratio")
+    empty = {k: np.zeros((0,), dtype=np.float32) for k in keys}
 
-    n = pose.shape[0]
+    n = rotvec.shape[0]
     if n < 2:
-        return {
-            "hh_sdf_total_depth_mm": None,
-            "hh_sdf_intersection_ratio": None,
-        }
+        return empty
+    if not hasattr(bm_x, "volume"):
+        raise RuntimeError(
+            "bm_x has no .volume attached; call attach_pretrained_volume() "
+            "before compute_hh_sdf_penetration()."
+        )
 
-    # bm_x forward expects per-joint blocks; mirror SMPL_Layer.forward.
-    kwargs = dict(
-        betas=shape,
-        global_orient=pose[:, 0],
-        body_pose=pose[:, 1:22].flatten(1),
-        left_hand_pose=pose[:, 22:37].flatten(1),
-        right_hand_pose=pose[:, 37:52].flatten(1),
-        jaw_pose=pose[:, 52:53].flatten(1),
-        leye_pose=bm_x.leye_pose.repeat(n, 1),
-        reye_pose=bm_x.reye_pose.repeat(n, 1),
-        return_full_pose=True,
-    )
-    kwargs["expression"] = (
-        expression.flatten(1) if expression is not None
-        else bm_x.expression.repeat(n, 1)
-    )
-
+    dev = rotvec.device
+    bm_x = bm_x.to(dev)
     with torch.no_grad():
-        out = bm_x(**kwargs)
-        # Apply world translation (volume.query is translation-equivariant
-        # but we need verts in the same frame so cross-body queries make sense).
-        verts = out.vertices + transl.unsqueeze(1)
-        joints = out.joints + transl.unsqueeze(1)
-        full_pose = out.full_pose
+        out = bm_x(
+            global_orient=rotvec[:, 0].reshape(n, 3),
+            body_pose=rotvec[:, 1:22].reshape(n, 63),
+            left_hand_pose=rotvec[:, 22:37].reshape(n, 45),
+            right_hand_pose=rotvec[:, 37:52].reshape(n, 45),
+            jaw_pose=rotvec[:, 52].reshape(n, 3),
+            betas=shape,
+            expression=(
+                expression if expression is not None
+                else bm_x.expression.to(dev).repeat(n, 1)
+            ),
+            leye_pose=bm_x.leye_pose.to(dev).repeat(n, 1),
+            reye_pose=bm_x.reye_pose.to(dev).repeat(n, 1),
+            return_full_pose=True,
+        )
+        verts = out.vertices  # (N, V, 3) pelvis-rooted
+        joints = out.joints  # (N, J, 3) pelvis-rooted
+        full_pose = out.full_pose  # (N, P) translation-invariant
 
+        shift = transl.to(dev).unsqueeze(1)
+        verts = verts + shift
+        joints = joints + shift
+
+        i_grid, j_grid = torch.meshgrid(
+            torch.arange(n, device=dev),
+            torch.arange(n, device=dev),
+            indexing='ij',
+        )
+        keep = i_grid != j_grid
+        i_idx = i_grid[keep]
+        j_idx = j_grid[keep]
+
+        bb_min = verts.min(dim=1).values
+        bb_max = verts.max(dim=1).values
+        overlap = ~(
+                (bb_max[i_idx] < bb_min[j_idx]).any(dim=-1)
+                | (bb_min[i_idx] > bb_max[j_idx]).any(dim=-1)
+        )
+        if not overlap.any():
+            return {k: np.zeros((1,), dtype=np.float32) for k in keys}
+        i_idx = i_idx[overlap]
+        j_idx = j_idx[overlap]
+        n_pairs = i_idx.shape[0]
+
+        points = verts[j_idx]  # (P, V, 3)
+        pair_state = SimpleNamespace(
+            full_pose=full_pose[i_idx],
+            vertices=verts[i_idx],
+            joints=joints[i_idx],
+        )
         bm_x.volume.detach_cache()
-        total_depth_mm = 0.0
-        n_inside = 0
-        n_total = 0
-        for i in range(n):
-            for j in range(n):
-                if i == j:
-                    continue
-                state = SimpleNamespace(
-                    full_pose=full_pose[i:i + 1].reshape(1, -1),
-                    vertices=verts[i:i + 1],
-                    joints=joints[i:i + 1],
-                )
-                sdf = bm_x.volume.query(verts[j:j + 1], state)  # [1, V]
-                total_depth_mm += torch.relu(-sdf).sum().item() * 1000.0
-                n_inside += int((sdf < 0).sum().item())
-                n_total += int(sdf.numel())
+        sdf = bm_x.volume.query(points, pair_state)  # (P, V)
 
+        # Unique-vert reduction: OR / max across all target bodies per source.
+        V = sdf.shape[-1]
+        depth_per_pair = torch.relu(-sdf)
+        max_depth_per_vert = torch.zeros(n, V, device=dev)
+        inside_count = torch.zeros(n, V, dtype=torch.long, device=dev)
+        j_expand = j_idx.unsqueeze(-1).expand(-1, V)
+        max_depth_per_vert.scatter_reduce_(
+            0, j_expand, depth_per_pair,
+            reduce='amax', include_self=False,
+        )
+        inside_count.scatter_add_(0, j_expand, (sdf < 0).long())
+
+    total_depth_mm = max_depth_per_vert.mean().item() * 1000.0
+    intersection_ratio = (inside_count > 0).float().mean().item()
     return {
-        "hh_sdf_total_depth_mm": total_depth_mm,
-        "hh_sdf_intersection_ratio": n_inside / max(n_total, 1),
+        "hh_sdf_total_depth_mm": np.asarray([total_depth_mm], dtype=np.float32),
+        "hh_sdf_intersection_ratio": np.asarray([intersection_ratio], dtype=np.float32),
     }
 
 
