@@ -31,7 +31,7 @@ https://github.com/user-attachments/assets/47fc7ecf-5235-471c-84b9-ccfeca6d56ea
 
 1. Clone Human3R.
 ```bash
-git clone https://github.com/fanegg/Human3R.git
+git clone https://github.com/AdrienBousquieEPFL/Human3R.git
 cd Human3R
 ```
 
@@ -64,6 +64,13 @@ pip install VolumetricSMPL
 # for evaluation
 pip install evo
 pip install open3d
+
+# torch-mesh-isect — CUDA BVH collision detector used ONLY by the evaluation
+# penetration-count metrics (Selfpen/Humhum N-Collisions); NOT needed for the
+# demo. There is no PyPI wheel, so build from source with nvcc on PATH. It needs
+# the CUDA-samples headers (helper_math.h) — set CUDA_SAMPLES_INC if the build
+# cannot find them. See https://github.com/vchoutas/torch-mesh-isect for details.
+pip install "git+https://github.com/vchoutas/torch-mesh-isect.git"
 ```
 
 3. Compile the cuda kernels for RoPE (as in CroCo v2).
@@ -101,6 +108,41 @@ CUDA_VISIBLE_DEVICES=0 python demo.py --model_path src/human3r_896L.pth \
     --downsample_factor 1 --reset_interval 100
 
 ```
+
+### Post-Optimization Demo (baseline vs. optimized)
+
+By default `demo.py` runs our **joint post-optimization** (`--optimize` is on):
+each frame's SMPL bodies are refined to reduce **human–human** and
+**self-penetration** collisions, while pose/translation priors keep them close to
+Human3R's prediction. In the viser viewer the un-optimized **baseline** mesh is
+overlaid against the **optimized** mesh so the two can be compared directly. Use
+`--no-optimize` for the baseline alone.
+
+```bash
+# Baseline vs. optimized comparison in the viewer (optimization is ON by default):
+CUDA_VISIBLE_DEVICES=0 python demo.py --model_path src/human3r_896L.pth \
+    --size 512 --seq_path examples/GoodMornin1.mp4 \
+    --subsample 1 --use_ttt3r --vis_threshold 2 \
+    --downsample_factor 1 --reset_interval 100
+
+# Baseline only (no post-optimization):
+CUDA_VISIBLE_DEVICES=0 python demo.py --model_path src/human3r_896L.pth \
+    --size 512 --seq_path examples/GoodMornin1.mp4 --no-optimize \
+    --subsample 1 --use_ttt3r --vis_threshold 2 \
+    --downsample_factor 1 --reset_interval 100
+```
+
+Key post-optimization flags (`python demo.py --help` lists them all):
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `--optimize` / `--no-optimize` | on | run refinement and overlay baseline vs. optimized (off = baseline only) |
+| `--opt_hh_weight` | `1e3` | weight on the human–human penetration term (`0` disables it) |
+| `--opt_selfpen_weight` | `1e3` | weight on the self-penetration term (`0` disables it) |
+| `--opt_pose_prior_weight` | `1e2` | 6D-rotation prior keeping poses near Human3R's |
+| `--opt_transl_prior_weight` | `1.0` | L2 translation-drift prior |
+| `--opt_max_iters` | `100` | Adam iterations per frame |
+| `--opt_lr` | `5e-3` | Adam learning rate |
 
 ### Evaluation
 Please refer to the [eval.md](docs/eval.md) for more details.

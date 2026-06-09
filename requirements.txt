@@ -27,4 +27,7 @@ smplx
 pyvista==0.42.3
 spaces==0.19.4
 git+https://github.com/mattloper/chumpy@9b045ff5d6588a24a0bab52c83f032e2ba433e17
-# TODO: Add torch-mesh-isect installation
+# NOTE: gsplat, pytorch3d, VolumetricSMPL, evo, open3d, and torch-mesh-isect
+# (eval-only collision metrics) are intentionally NOT listed here — they need
+# special build flags / CUDA and are installed via the steps in README.md.
+# `pip install -r requirements.txt` alone is therefore not sufficient.
