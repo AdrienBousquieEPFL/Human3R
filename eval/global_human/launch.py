@@ -108,7 +108,7 @@ def get_args_parser():
     )
     parser.add_argument("--opt_max_iters", type=int, default=100)
     parser.add_argument("--opt_lr", type=float, default=5e-3)
-    parser.add_argument("--opt_hh_weight", type=float, default=1e3,
+    parser.add_argument("--opt_hh_weight", type=float, default=3e3,
                         help="Weight on human-human penetration. 0 disables.")
     parser.add_argument("--opt_selfpen_weight", type=float, default=1e3,
                         help="Weight on per-body self-penetration. 0 disables.")

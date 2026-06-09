@@ -137,7 +137,7 @@ Key post-optimization flags (`python demo.py --help` lists them all):
 | Flag | Default | Meaning |
 | --- | --- | --- |
 | `--optimize` / `--no-optimize` | on | run refinement and overlay baseline vs. optimized (off = baseline only) |
-| `--opt_hh_weight` | `1e3` | weight on the human–human penetration term (`0` disables it) |
+| `--opt_hh_weight` | `3e3` | weight on the human–human penetration term (`0` disables it) |
 | `--opt_selfpen_weight` | `1e3` | weight on the self-penetration term (`0` disables it) |
 | `--opt_pose_prior_weight` | `1e2` | 6D-rotation prior keeping poses near Human3R's |
 | `--opt_transl_prior_weight` | `1.0` | L2 translation-drift prior |

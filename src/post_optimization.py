@@ -327,7 +327,7 @@ def optimize_frame_inplace(
     device: torch.device,
     max_iters: int = 100,
     lr: float = 5e-3,
-    hh_weight: float = 1e3,
+    hh_weight: float = 3e3,
     selfpen_weight: float = 1e3,
     pose_prior_weight: float = 1e2,
     transl_prior_weight: float = 1.0,

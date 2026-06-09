@@ -13,7 +13,7 @@ output_root="/work/courses/digital_human/team8/evaluations"
 resume_dir=""
 skip_existing=0
 # Joint post-optimization weight passthroughs. Empty means "let launch.py use
-# its default" (1e3 hh, 1e3 selfpen, 1e2 pose_prior, 1.0 transl_prior, 100
+# its default" (3e3 hh, 1e3 selfpen, 1e2 pose_prior, 1.0 transl_prior, 100
 # iters, 5e-3 lr, 1e-6 converge_below). Override e.g. --opt_hh_weight 0 to
 # disable just the humhum term, --opt_selfpen_weight 0 to disable selfpen.
 opt_max_iters=""

@@ -129,7 +129,7 @@ def parse_args():
     parser.add_argument(
         "--opt_hh_weight",
         type=float,
-        default=1e3,
+        default=3e3,
         help="Weight on the human-human penetration term.",
     )
     parser.add_argument(
